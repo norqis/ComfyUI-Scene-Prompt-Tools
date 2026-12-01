@@ -19,7 +19,7 @@ const server = http.createServer(async (request, response) => {
         window.node=window.makeNode();
         const preview=id=>({id,url:image+'#'+id,width:600,height:800});
         const description=prefix=>'<p>'+prefix+' paragraph <code>inline outfit</code></p><pre><code>'+prefix+'1\\n'+prefix+'2 &lt;literal&gt;</code></pre><script>window.descriptionInjected=true<'+'/script><img src="x" onerror="window.descriptionInjected=true"><a href="javascript:window.descriptionInjected=true">unsafe link</a><a href="https://example.com/reference">Reference</a>';
-        const candidate=(id,query)=>({sha256:id.toString(16).padStart(64,'0'),size_kb:10,model_id:id,version_id:id===2?11:id+10,file_id:id+20,name:'Model '+id+' '+query+' long title for responsive layout',version_name:'v1',creator_name:id===2?'':id===3?'Author with a very long Unicode 名前 which must truncate':'作者 <script>literal<'+'/script>',base_model:id===3?'Illustrious XL with a very long model family name':'Illustrious',model_type:'LORA',installable:true,apply_model_mode:'Illustrious',triggers:['trigger'],description:description('outfit'),version_description:description('version'),gallery:[],image_url:'',model_stats:id===2?{downloadCount:null,collectedCount:'invalid',thumbsUpCount:null}:{downloadCount:5200,collectedCount:1200,thumbsUpCount:0},updated_at:id===2?null:'2026-11-15T12:00:00Z'});
+        const candidate=(id,query)=>({sha256:id.toString(16).padStart(64,'0'),size_kb:10,model_id:id,version_id:id===2?11:id+10,file_id:id+20,file_name:window.filenameOverride||'fixture.safetensors',name:'Model '+id+' '+query+' long title for responsive layout',version_name:'v1',creator_name:id===2?'':id===3?'Author with a very long Unicode 名前 which must truncate':'作者 <script>literal<'+'/script>',base_model:id===3?'Illustrious XL with a very long model family name':'Illustrious',model_type:'LORA',installable:true,apply_model_mode:'Illustrious',triggers:['trigger'],description:description('outfit'),version_description:description('version'),gallery:[],image_url:'',model_stats:id===2?{downloadCount:null,collectedCount:'invalid',thumbsUpCount:null}:{downloadCount:5200,collectedCount:1200,thumbsUpCount:0},updated_at:id===2?null:'2026-11-15T12:00:00Z'});
         window.api={async fetchApi(path,options={}){
             window.calls.push({path,body:options.body?JSON.parse(options.body):null});
             const url=new URL(path,'http://fixture'), body=options.body?JSON.parse(options.body):{}, reply=(data,status=200)=>({ok:status===200,status,text:async()=>JSON.stringify(data)});
@@ -69,9 +69,9 @@ const server = http.createServer(async (request, response) => {
                 if(window.downloadError)return reply({error:'download offline'},503);
                 if(window.disabledDownload)return reply({error:'Creator disabled',code:'civitai_download_disabled'},401);
                 if(!window.authenticated)return reply({error:'Authentication required',code:'civitai_auth_required'},401);
-                if(window.fileExists&&body.existing_action==='ask')return reply({error:'既に存在します。再取得しますか？',code:'civitai_file_exists',existing_name:(body.directory?body.directory+'/':'')+'fixture.safetensors'},409);
+                if(window.fileExists&&body.existing_action==='ask')return reply({error:'既に存在します。再取得しますか？',code:'civitai_file_exists',existing_name:(body.directory?body.directory+'/':'')+body.filename},409);
                 if(window.fileExists&&body.existing_action==='select'&&window.existingDifferent)return reply({candidate:null,lora_name:body.existing_name});
-                window.ownedItems=[...new Set([...(window.ownedItems||[]),body.model_id])];window.ownedNames||={};window.ownedNames[body.model_id]=(body.directory?body.directory+'/':'')+'fixture.safetensors';return reply({candidate:candidate(body.model_id,''),lora_name:(body.directory?body.directory+'/':'')+'fixture.safetensors'});
+                window.ownedItems=[...new Set([...(window.ownedItems||[]),body.model_id])];window.ownedNames||={};window.ownedNames[body.model_id]=(body.directory?body.directory+'/':'')+body.filename;return reply({candidate:candidate(body.model_id,''),lora_name:(body.directory?body.directory+'/':'')+body.filename});
             }
             throw new Error('Unexpected API '+path);
         }};
@@ -463,6 +463,8 @@ try {
         assert.equal(await destination.getByRole('button',{name:'閉じる',exact:true}).isDisabled(),true);
         assert.equal(await destination.locator('input,button').evaluateAll(nodes=>nodes.every(node=>node.disabled)),true);
         assert.equal(await destination.locator('.pc-civitai-download-actions button').first().evaluate(node=>getComputedStyle(node).color),'rgb(133, 137, 147)','busy actions are visibly gray');
+        assert.equal(await destination.locator('input[name=filename]').isDisabled(),true);
+        assert.equal(await destination.locator('input[name=filename]').evaluate(node=>getComputedStyle(node).color),'rgb(133, 137, 147)','busy filename is visibly gray');
         await destination.getByRole('button',{name:'閉じる',exact:true}).evaluate(button=>button.click());
         await destination.evaluate(dialog=>dialog.parentElement.click()); await page.keyboard.press('Escape');
         await page.evaluate(()=>window.current.dismiss());
@@ -487,6 +489,7 @@ try {
     await page.evaluate(()=>window.authenticated=false);
     await detail.getByRole('button',{name:'取得',exact:true}).click();
     await page.getByRole('dialog',{name:'LoRAを取得',exact:true}).getByRole('combobox',{name:'保存先',exact:true}).fill('auth/snapshot');
+    await page.getByRole('dialog',{name:'LoRAを取得',exact:true}).getByRole('textbox',{name:'ファイル名',exact:false}).fill('認証後の衣装.safetensors');
     await acquireAndSelect();
     const failure = page.getByRole('dialog',{name:'取得に失敗しました'}); await failure.waitFor();
     assert.equal(await failure.getByRole('button',{name:'再試行',exact:true}).count(),0,'auth-required error waits for authentication before retry');
@@ -498,10 +501,12 @@ try {
     const downloads = await page.evaluate(()=>window.downloads);
     await auth.getByRole('button',{name:'認証',exact:true}).click(); await auth.waitFor({state:'detached'});
     assert.equal(await page.evaluate(()=>window.downloads), downloads);
+    await page.getByRole('dialog',{name:'LoRAを取得',exact:true}).evaluate(dialog=>{dialog.querySelector('input[name=filename]').value='後から変えた名前.safetensors';dialog.querySelector('[role=combobox]').value='later';});
     await failure.getByRole('button',{name:'再取得',exact:true}).click();
-    await page.waitForFunction(()=>window.node.widgets.find(widget=>widget.name==='lora_name').value==='auth/snapshot/fixture.safetensors');
+    await page.waitForFunction(()=>window.node.widgets.find(widget=>widget.name==='lora_name').value==='auth/snapshot/認証後の衣装.safetensors');
     await assertPromptTextsUnchanged();
     assert.equal(await page.evaluate(()=>window.calls.filter(call=>call.path.endsWith('/download')).at(-1).body.directory),'auth/snapshot');
+    assert.equal(await page.evaluate(()=>window.calls.filter(call=>call.path.endsWith('/download')).at(-1).body.filename),'認証後の衣装.safetensors');
     assert.doesNotMatch(await page.evaluate(()=>JSON.stringify(window.node.properties)), /fixture-secret|gallery|description|image_url/);
     await search.locator('.pc-lora-head').getByRole('button',{name:'戻る',exact:true}).click(); assert.equal(await search.getAttribute('aria-label'),'Civitai Search');
     await search.locator('.pc-civitai-results').evaluate(node=>node.scrollTop=650);
@@ -594,10 +599,42 @@ try {
     assert.equal(await page.evaluate(()=>window.calls.filter(call=>call.path.includes('/search?')).length),searchesAfterLate);
     await page.keyboard.press('Escape');
     // Destination picker supports typed/new folders, tree keys, root and download-only without undo.
-    await page.evaluate(()=>{window.node.sceneCivitaiSearchCleanup?.();window.node=window.makeNode();window.ownedItems=[];window.ownedNames={};window.authenticated=true;window.open();});
+    await page.evaluate(()=>{window.node.sceneCivitaiSearchCleanup?.();window.node=window.makeNode();window.ownedItems=[];window.ownedNames={};window.filenameOverride='x'.repeat(343)+'.safetensors';window.authenticated=true;window.open();});
     await cards.first().click(); await detail.getByRole('button',{name:'取得',exact:true}).click();
     const destination = page.getByRole('dialog',{name:'LoRAを取得',exact:true}), directory = destination.getByRole('combobox',{name:'保存先',exact:true});
     await destination.getByText('空欄はLoRAフォルダ直下。新しい保存先も入力できます。',{exact:true}).waitFor();
+    const filename = destination.getByRole('textbox',{name:'ファイル名',exact:false});
+    assert.equal((await filename.inputValue()).length,355,'long metadata default is displayed without silent truncation');
+    assert.equal(await filename.getAttribute('maxlength'),null);
+    assert.equal(await filename.getAttribute('name'),'filename');
+    assert.equal(await filename.getAttribute('required'),'');
+    assert.equal(await filename.evaluate(input=>input.labels[0].htmlFor===input.id&&input.labels[0].querySelector('.pc-required-star')?.textContent.trim()==='*'),true);
+    assert.equal(await destination.locator('.pc-civitai-filename-error').isVisible(),false,'untouched initial metadata is not shown as an error');
+    const invalidCalls = await page.evaluate(()=>window.downloads);
+    const initialBusy = await destination.getAttribute('aria-busy');
+    await destination.getByRole('button',{name:'取得',exact:true}).click();
+    assert.match(await filename.evaluate(input=>input.validationMessage),/255/);
+    assert.equal(await filename.evaluate(input=>input===document.activeElement),true);
+    assert.equal(await destination.getAttribute('aria-busy'),initialBusy,'invalid submission never enters the busy state');
+    for (const invalid of ['', '.safetensors', '.SAFETENSORS', '..safetensors', '../bad.safetensors', 'CON.safetensors', 'bad.txt', '😀'.repeat(122)+'.safetensors']) {
+        await filename.fill(invalid);
+        assert.equal(await destination.locator('.pc-civitai-filename-error').isVisible(),false,'typing clears the previous error');
+        await destination.getByRole('button',{name:'取得して選択',exact:true}).click();
+        assert.equal(await filename.evaluate(input=>input.validity.valid),false);
+        assert.equal(await page.evaluate(()=>window.downloads),invalidCalls,'invalid filenames never start a request');
+    }
+    // Construct the lone surrogate inside the browser; the automation transport normalizes it to U+FFFD.
+    await filename.evaluate(input=>{input.value=String.fromCharCode(0xd800)+'.safetensors';input.dispatchEvent(new Event('input',{bubbles:true}));});
+    await destination.getByRole('button',{name:'取得して選択',exact:true}).click();
+    assert.match(await filename.evaluate(input=>input.validationMessage),/無効な文字/);
+    assert.equal(await page.evaluate(()=>window.downloads),invalidCalls);
+    for (const valid of ['.foo.safetensors','x'.repeat(243)+'.safetensors','😀'.repeat(121)+'x.safetensors']) {
+        await filename.fill(valid); await directory.focus();
+        assert.equal(await filename.evaluate(input=>input.validity.valid),true,'dotfiles with a basename and 255 UTF-16 code units are accepted after editing');
+    }
+    await filename.fill('衣装 😀.safetensors');
+    assert.equal(await filename.evaluate(input=>input.validity.valid),true,'a valid edit recovers native validity');
+    await page.evaluate(()=>window.filenameOverride=null);
     assert.equal(await directory.inputValue(),'llm');
     await destination.getByRole('button',{name:'保存先を選択',exact:true}).click();
     const lastDirectory = destination.getByRole('option',{name:'z19',exact:true});
@@ -619,6 +656,9 @@ try {
     assert.equal(await lastDirectory.evaluate(node=>{const rect=node.getBoundingClientRect();return node.contains(document.elementFromPoint(rect.x+rect.width/2,rect.y+rect.height/2));}),true,'last folder is clickable on narrow screens');
     for (const button of await destination.locator('.pc-civitai-download-actions button').all()) assert.equal(await button.evaluate(node=>{const rect=node.getBoundingClientRect();return rect.top>=0&&rect.bottom<=innerHeight&&node.contains(document.elementFromPoint(rect.x+rect.width/2,rect.y+rect.height/2));}),true,'footer actions stay visible and clickable with dropdown open');
     await page.screenshot({path:resolve(screenshots,'download-destination-narrow.png')});
+    await page.setViewportSize({width:420,height:740});
+    assert.equal(await filename.evaluate(input=>{const box=input.getBoundingClientRect();return box.width>150&&box.left>=0&&box.right<=innerWidth;}),true,'editable filename stays visible at 420px');
+    await page.screenshot({path:resolve(screenshots,'download-filename-420.png')});
     await lastDirectory.click();
     await page.setViewportSize({width:1600,height:1000});
     await directory.fill('new/A/B');
@@ -626,10 +666,12 @@ try {
     await destination.getByRole('button',{name:'取得',exact:true}).click(); await destination.waitFor({state:'detached'});
     assert.equal(await page.evaluate(()=>JSON.stringify({widgets:window.node.widgets,properties:window.node.properties,transactions:window.transactions})),valuesBeforeOnly);
     assert.equal(await page.evaluate(()=>window.calls.filter(call=>call.path.endsWith('/download')).at(-1).body.directory),'new/A/B');
+    assert.equal(await page.evaluate(()=>window.calls.filter(call=>call.path.endsWith('/download')).at(-1).body.filename),'衣装 😀.safetensors');
     assert((await page.evaluate(()=>window.catalogRefresh))>0);
     await detail.getByRole('button',{name:'取得',exact:true}).click(); assert.equal(await directory.inputValue(),'new/A/B');
+    assert.equal(await filename.inputValue(),'衣装 😀.safetensors','reopening defaults to the actual saved basename');
     await directory.fill(''); await destination.getByRole('button',{name:'取得して選択',exact:true}).click(); await destination.waitFor({state:'detached'});
-    assert.equal(await page.evaluate(()=>window.node.widgets.find(widget=>widget.name==='lora_name').value),'fixture.safetensors');
+    assert.equal(await page.evaluate(()=>window.node.widgets.find(widget=>widget.name==='lora_name').value),'衣装 😀.safetensors');
     await assertPromptTextsUnchanged();
     // Same-object newer search invalidates an older pending acquisition before any mutation/catalog refresh.
     await detail.getByRole('button',{name:'取得',exact:true}).click();
@@ -842,6 +884,8 @@ try {
     await page.keyboard.press('Escape');await page.evaluate(()=>window.open());await cards.first().waitFor();
     assert.equal(await cards.first().evaluate(node=>node.classList.contains('pc-lora-selected')),true);
     await cards.first().click();await detail.getByRole('button',{name:'取得',exact:true}).click();
+    assert.equal(await filename.inputValue(),'1.safetensors','an owned file defaults to its actual basename instead of provider metadata');
+    await filename.fill('衝突する衣装.safetensors');
     await page.evaluate(()=>{window.fileExists=true;window.existingDifferent=true;window.collisionBefore=JSON.stringify({widgets:window.node.widgets,properties:window.node.properties,transactions:window.transactions});});
     await destination.getByRole('button',{name:'取得',exact:true}).click();
     const exists=page.getByRole('dialog',{name:'既に存在します。再取得しますか？',exact:true});await exists.waitFor();
@@ -855,13 +899,17 @@ try {
     assert.equal(await page.evaluate(()=>window.calls.filter(call=>call.path.endsWith('/download')).at(-1).body.existing_action),'select');
     assert.equal(await page.evaluate(()=>window.node.widgets.find(widget=>widget.name==='positive').value),'manual');
     assert.deepEqual(await page.evaluate(()=>window.node.properties),{},'different local bytes do not acquire the Civitai identity or triggers');
-    assert.equal(await page.evaluate(()=>window.node.widgets.find(widget=>widget.name==='lora_name').value),'folder/fixture.safetensors');
+    assert.equal(await page.evaluate(()=>window.node.widgets.find(widget=>widget.name==='lora_name').value),'folder/衝突する衣装.safetensors');
+    assert.equal(await page.evaluate(()=>window.calls.filter(call=>call.path.endsWith('/download')).at(-1).body.filename),'衝突する衣装.safetensors');
     assert.equal(await page.evaluate(()=>window.progressListeners.size),0);
     // Replace keeps the user's initial action and directory, and unlocks after completion.
-    await detail.getByRole('button',{name:'取得',exact:true}).click();await directory.fill('a/b');await destination.getByRole('button',{name:'取得して選択',exact:true}).click();await exists.waitFor();
+    await detail.getByRole('button',{name:'取得',exact:true}).click();await directory.fill('a/b');await filename.fill('置換する衣装.safetensors');await destination.getByRole('button',{name:'取得して選択',exact:true}).click();await exists.waitFor();
+    await destination.evaluate(dialog=>{dialog.querySelector('input[name=filename]').value='changed.safetensors';dialog.querySelector('[role=combobox]').value='changed';});
     await exists.getByRole('button',{name:'再取得',exact:true}).click();await destination.waitFor({state:'detached'});
     assert.equal(await page.evaluate(()=>window.calls.filter(call=>call.path.endsWith('/download')).at(-1).body.existing_action),'replace');
     assert.equal(await page.evaluate(()=>window.calls.filter(call=>call.path.endsWith('/download')).at(-1).body.directory),'a/b');
+    assert.equal(await page.evaluate(()=>window.calls.filter(call=>call.path.endsWith('/download')).at(-1).body.filename),'置換する衣装.safetensors');
+    assert.equal(await page.evaluate(()=>window.node.widgets.find(widget=>widget.name==='lora_name').value),'a/b/置換する衣装.safetensors');
     assert.equal(await page.evaluate(()=>window.node.widgets.find(widget=>widget.name==='positive').value),'manual');
     await assertPromptTextsUnchanged();
     assert.deepEqual(await page.evaluate(()=>window.node.properties.scene_civitai.managed_triggers),[]);

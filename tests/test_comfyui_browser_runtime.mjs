@@ -2992,12 +2992,14 @@ window.__sceneSeedRuntimeTest = {
     await nativeSearch.getByRole('button',{name:'取得',exact:true}).click();
     const nativeDestination = page.getByRole('dialog',{name:'LoRAを取得',exact:true});
     await nativeDestination.getByText('空欄はLoRAフォルダ直下。新しい保存先も入力できます。',{exact:true}).waitFor();
+    assert.equal(await nativeDestination.getByRole('textbox',{name:'ファイル名',exact:false}).inputValue(),'runtime-hat.safetensors');
     await nativeDestination.getByRole('button',{name:'保存先を選択',exact:true}).click();
     await nativeDestination.getByRole('option',{name:'local/test',exact:true}).click();
     await nativeDestination.getByRole('button',{name:'取得',exact:true}).click();
     await nativeDestination.waitFor({state:'detached'});
     assert.equal(await page.evaluate(id=>{const node=window.app.graph.getNodeById(id);return JSON.stringify({values:node.serialize().widgets_values,properties:node.properties});},queryOnlyLora),nativeBeforeAcquire,'native download-only preserves node values and properties');
     assert.equal(llmRequests.at(-1).body.directory,'local/test');
+    assert.equal(llmRequests.at(-1).body.filename,'runtime-hat.safetensors');
     await nativeSearch.getByRole('button',{name:'戻る',exact:true}).click();
 
     await page.setViewportSize({width:360,height:740});
@@ -3869,8 +3871,15 @@ window.__sceneSeedRuntimeTest = {
     await page.screenshot({path:resolve(screenshotDirectory,'native-owned-renamed.png')});
     await ownedCard.click();
     await nestedSearch.getByRole('button',{name:'取得',exact:true}).click();
-    await page.getByRole('dialog',{name:'LoRAを取得',exact:true}).getByRole('button',{name:'取得して選択',exact:true}).click();
-    await page.getByRole('dialog',{name:'LoRAを取得',exact:true}).waitFor({state:'detached'});await page.keyboard.press('Escape');
+    const nestedDestination=page.getByRole('dialog',{name:'LoRAを取得',exact:true});
+    const nestedFilename=nestedFixture.lora_name.replaceAll('\\','/').split('/').at(-1);
+    assert.equal(await nestedDestination.getByRole('textbox',{name:'ファイル名',exact:false}).inputValue(),nestedFilename,'native owned acquisition uses the actual renamed basename');
+    assert.notEqual(nestedFilename,runtimeCandidate.file_name);
+    await nestedDestination.getByRole('button',{name:'取得して選択',exact:true}).click();
+    await nestedDestination.waitFor({state:'detached'});
+    assert.equal(llmRequests.at(-1).body.filename,nestedFilename);
+    assert.equal(await page.evaluate(id=>window.app.graph.getNodeById(id).widgets.find(widget=>widget.name==='lora_name').value,nestedNode),nestedFixture.lora_name,'native selection applies the actual Unicode file path');
+    await page.keyboard.press('Escape');
     for(const reload of [false,true]) {
         await page.evaluate(async({id,reload})=>{const app=window.app;if(reload)await app.loadGraphData(JSON.parse(JSON.stringify(app.graph.serialize())),true,true);await app.graph.getNodeById(id).widgets.find(widget=>widget.sceneRole==='lora_select').callback();},{id:nestedNode,reload});
         const picker=page.getByRole('dialog',{name:'LoRAを選択',exact:true});

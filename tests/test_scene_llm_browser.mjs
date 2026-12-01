@@ -13,7 +13,7 @@ const server = http.createServer(async (request, response) => {
         import {openCivitaiSearch,openLLMSettings} from '/web/scene_prompt_civitai.js';
         import {injectStyle} from '/web/scene_prompt_style.js';
         injectStyle();
-        const candidate=(id)=>({model_id:id,version_id:id+10,file_id:id+20,name:'LoRA '+id,version_name:'v'+id,base_model:'Illustrious',triggers:['tag'+id],size_kb:1200,image_url:'data:image/svg+xml,%3Csvg xmlns="http://www.w3.org/2000/svg" width="20" height="20"%3E%3Crect width="20" height="20" fill="%23366387"/%3E%3Ccircle cx="10" cy="8" r="5" fill="%23b3d9c4"/%3E%3C/svg%3E',model_url:'https://civitai.red/models/'+id,stats:{downloadCount:id},acquired:id===2,lora_name:'llm/'+id+'.safetensors'});
+        const candidate=(id)=>({model_id:id,version_id:id+10,file_id:id+20,file_name:id+'.safetensors',name:'LoRA '+id,version_name:'v'+id,base_model:'Illustrious',triggers:['tag'+id],size_kb:1200,image_url:'data:image/svg+xml,%3Csvg xmlns="http://www.w3.org/2000/svg" width="20" height="20"%3E%3Crect width="20" height="20" fill="%23366387"/%3E%3Ccircle cx="10" cy="8" r="5" fill="%23b3d9c4"/%3E%3C/svg%3E',model_url:'https://civitai.red/models/'+id,stats:{downloadCount:id},acquired:id===2,lora_name:'llm/'+id+'.safetensors'});
         window.calls=[];window.fail=false;window.resultCount=12;window.rawResponse=null;window.bodyReads=0;window.savedSettings={base_url:'http://127.0.0.1/v1',port:8080,model:'model-a',api_key_set:true};
         const graph={getNodeById:()=>window.node,beforeChange(){window.transactions=(window.transactions||0)+1},afterChange(){}};
         window.node={id:1,graph,properties:{scene_civitai:{query:'hat',sort:'Most Downloaded',...candidate(2),managed_triggers:['tag2']}},widgets:Object.entries({model_mode:'Illustrious',positive:'manual, tag2',lora_name:'llm/2.safetensors'}).map(([name,value])=>({name,value}))};
@@ -86,6 +86,7 @@ try {
     await page.screenshot({ path: resolve(reviewDirectory, "civitai-details.png") });
     await acquireAndSelect();
     await page.waitForFunction(()=>window.node.widgets.find(widget=>widget.name==='lora_name').value==='llm/1.safetensors');
+    assert.equal(await page.evaluate(()=>window.calls.filter(call=>call.path.endsWith('/download')).at(-1).body.filename),'1.safetensors');
     assert.equal(await page.evaluate(()=>window.node.widgets.find(widget=>widget.name==='positive').value),'manual, tag2');
     assert.deepEqual(await page.evaluate(()=>window.node.properties.scene_civitai.managed_triggers),[]);
     assert.doesNotMatch(await page.evaluate(()=>JSON.stringify(window.node.properties)),/gallery|description|image_url|stats/);

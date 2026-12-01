@@ -369,6 +369,20 @@ def lora_root():
     return Path(paths[0]).resolve()
 
 
+def _validate_filename(name):
+    if (not isinstance(name, str) or not name or os.path.splitext(name)[1].lower() != ".safetensors"
+            or re.search(r'[<>:"/\\|?*\x00-\x1f]', name) or name.endswith((".", " "))
+            or PureWindowsPath(name).is_reserved()):
+        raise ValueError("Invalid LoRA filename: use a valid .safetensors filename.")
+    try:
+        length = len(name.encode("utf-16-le")) // 2
+    except UnicodeEncodeError as exc:
+        raise ValueError("Invalid LoRA filename: invalid Unicode character.") from exc
+    if length > 255:
+        raise ValueError("Invalid LoRA filename: maximum length is 255 UTF-16 code units.")
+    return name
+
+
 def _filename(candidate, disposition=None):
     from email.message import Message
     from email.utils import collapse_rfc2231_value
@@ -378,11 +392,7 @@ def _filename(candidate, disposition=None):
     values = [value for key, value in (message.get_params(header="content-disposition", unquote=True) or [])[1:] if key == "filename"]
     extended = next((value for value in values if isinstance(value, tuple)), None)
     name = collapse_rfc2231_value(extended, errors="strict") if extended is not None else values[0] if values else candidate["file_name"]
-    if (not isinstance(name, str) or not name or not name.lower().endswith(".safetensors")
-            or re.search(r'[<>:"/\\|?*\x00-\x1f]', name) or name.endswith((".", " "))
-            or PureWindowsPath(name).is_reserved()):
-        raise ValueError("Civitai returned an invalid LoRA filename.")
-    return name
+    return _validate_filename(name)
 
 
 def _sha256(path):
@@ -741,18 +751,22 @@ def _download_headers(url, token):
     return {}
 
 
-async def download(identity, model_mode, host="civitai.red", user_id="default", directory="llm", progress=None, existing_action="reuse", existing_name=""):
+async def download(identity, model_mode, host="civitai.red", user_id="default", directory="llm", progress=None, existing_action="reuse", existing_name="", filename=None):
     global _DOWNLOAD_LOCK
     host = validate_host(host)
     ids = candidate_identity(identity)
     root = lora_root()
     folder = await _file_io(_relative_target, root, directory)
+    destination = None
+    if filename is not None:
+        _validate_filename(filename)
+        destination = await _file_io(_relative_target, root, (folder / filename).relative_to(root).as_posix())
     if existing_action not in ("reuse", "ask", "select", "replace"):
         raise ValueError("Unsupported existing file action.")
     confirmed = None
     if existing_action in ("select", "replace"):
         confirmed = await _file_io(_relative_target, root, existing_name)
-        if confirmed.parent != folder or not await _file_io(confirmed.is_file):
+        if confirmed.parent != folder or (destination is not None and confirmed != destination) or not await _file_io(confirmed.is_file):
             raise ValueError("指定された保存先に既存LoRAがありません。")
     token = await _token(user_id)
     if _DOWNLOAD_LOCK is None:
@@ -762,12 +776,16 @@ async def download(identity, model_mode, host="civitai.red", user_id="default", 
         candidate = next((item for item in normalize(model, model_mode, host) if candidate_identity(item) == ids), None)
         if candidate is None:
             raise ValueError("Selected LoRA is unavailable or incompatible with this model mode.")
+        name = ""
         if existing_action == "select":
             name = canonical_lora_name(confirmed.relative_to(root).as_posix())
             if not await _file_io(_matching_file, candidate, confirmed):
                 return {"lora_name": name, "candidate": None}
-        else:
-            name = await _file_io(_existing, candidate, root, await _file_io(_manifest, root), folder) if existing_action == "reuse" else ""
+        elif existing_action == "reuse":
+            if destination is not None:
+                name = await _file_io(_download_collision, candidate, root, destination)
+            else:
+                name = await _file_io(_existing, candidate, root, await _file_io(_manifest, root), folder)
         if not name:
             version = next(item for item in model["modelVersions"] if item["id"] == ids[1])
             file = next(item for item in version["files"] if item["id"] == ids[2])
@@ -821,8 +839,9 @@ async def download(identity, model_mode, host="civitai.red", user_id="default", 
                                 except Exception:
                                     pass  # Progress delivery must not change the file acquisition result.
                         report()
-                        filename = _filename(candidate, response.headers.get("Content-Disposition"))
-                        destination = await _file_io(_relative_target, root, (folder / filename).relative_to(root).as_posix())
+                        if destination is None:
+                            final_filename = _filename(candidate, response.headers.get("Content-Disposition"))
+                            destination = await _file_io(_relative_target, root, (folder / final_filename).relative_to(root).as_posix())
                         if existing_action == "replace" and destination != confirmed:
                             if await _file_io(destination.exists):
                                 raise DownloadExistsError(root, destination)
