@@ -38,7 +38,8 @@ const server = http.createServer(async (request, response) => {
                 if(window.failSearchAuth){window.failSearchAuth=false;return reply({error:'Red authentication required',code:'civitai_auth_required'},401);}
                 if(window.failSearch){window.failSearch=false;return reply({error:'search offline'},503);}
                 if(window.deferSearch){window.deferSearch=false;await new Promise(done=>window.releaseSearch=done);}
-                return reply({items:Array.from({length:30},(_,index)=>({...candidate(index+1,url.searchParams.get('query')||''),installable:url.searchParams.get('model_type')==='LORA',...(window.acquiredItems?{acquired:true,lora_name:'folder/'+(index+1)+'.safetensors'}:{})}))});
+                const offset=Number(url.searchParams.get('offset')||0), total=window.paginationMode?65:30;
+                return reply({offset,next_offset:offset+30<total?offset+30:null,items:window.emptyPage&&offset===30?[]:Array.from({length:Math.min(30,Math.max(0,total-offset))},(_,index)=>({...candidate(offset+index+1,url.searchParams.get('query')||''),installable:url.searchParams.get('model_type')==='LORA',...(window.acquiredItems?{acquired:true,lora_name:'folder/'+(offset+index+1)+'.safetensors'}:{})}))});
             }
             if(url.pathname.endsWith('/gallery')){
                 if(window.failGalleryAuth)return reply({error:'Gallery authentication required',code:'civitai_auth_required'},401);
@@ -87,6 +88,65 @@ await new Promise(done => server.listen(0, "127.0.0.1", done));
 const browser = await chromium.launch({ headless: true });
 const screenshots = resolve(tmpdir(), "scene-civitai-details-review");
 await mkdir(screenshots, { recursive: true });
+async function verifySearchPagination() {
+    const page = await browser.newPage({ viewport: { width: 420, height: 900 } });
+    const errors=[]; page.on('pageerror',error=>errors.push(error.message));
+    await page.goto(`http://127.0.0.1:${server.address().port}`); await page.waitForFunction(()=>window.ready);
+    await page.evaluate(()=>{window.paginationMode=true;window.galleryDelay=false;});
+    await page.getByRole('button',{name:'Open',exact:true}).click();
+    const search=page.locator('.pc-civitai-search-dialog'), pager=search.getByRole('navigation',{name:'検索結果のページ'}), cards=search.locator('.pc-civitai-card');
+    const next=pager.getByRole('button',{name:'次へ',exact:true}), previous=pager.getByRole('button',{name:'前へ',exact:true});
+    const waitPage=async(number,count)=>{await page.waitForFunction(({number,count})=>document.querySelector('.pc-civitai-pagination span')?.textContent===number+'ページ · '+count+'件表示'&&document.querySelector('.pc-civitai-pagination button:last-child').disabled===(number===3),{number,count});assert.equal(await cards.count(),count);};
+    await waitPage(1,30); assert.equal(await previous.isDisabled(),true);
+    await next.click(); await waitPage(2,30);
+    assert.match(await cards.first().textContent(),/Model 31/);
+    const scrollTop=await search.locator('.pc-civitai-results').evaluate(list=>{list.scrollTop=200;return list.scrollTop;});
+    await cards.first().evaluate(card=>card.click()); assert.equal(await pager.isVisible(),false);
+    await search.getByRole('button',{name:'戻る',exact:true}).click(); await waitPage(2,30); assert.equal(await pager.isVisible(),true);
+    assert.equal(await search.locator('.pc-civitai-results').evaluate(list=>list.scrollTop),scrollTop,'detail Back restores this page scroll position');
+    const before=await page.evaluate(()=>window.calls.filter(call=>call.path.includes('/search?')).length);
+    await page.evaluate(()=>{window.node.sceneCivitaiSearchCleanup();window.open();}); await waitPage(2,30);
+    assert.equal(await page.evaluate(()=>window.calls.filter(call=>call.path.includes('/search?')).length),before,'reopening keeps only the successful page without another search');
+    assert.doesNotMatch(await search.locator('[role="status"]').textContent(),/前回成功した条件/,'pagination metadata is not a changed criterion');
+    await next.click(); await waitPage(3,5); assert.equal(await next.isDisabled(),true);
+    assert.equal(await search.locator('.pc-civitai-results').evaluate(list=>list.scrollTop),0,'successful page changes reset the grid position');
+    await previous.click(); await waitPage(2,30);
+    await search.getByRole('searchbox',{name:'検索語'}).fill('draft');
+    await previous.click(); await waitPage(1,30);
+    assert.equal(await page.evaluate(()=>new URL(window.calls.filter(call=>call.path.includes('/search?')).at(-1).path,location.origin).searchParams.get('query')),'','paging uses the successful criteria rather than an unsubmitted draft');
+    assert.equal(await search.locator('[role="status"]').textContent(),'前回成功した条件の検索結果','a newer draft stays visibly distinct from successful paging criteria');
+    await next.click(); await waitPage(2,30);
+    await search.getByRole('button',{name:'検索',exact:true}).click(); await waitPage(1,30);
+    await next.click(); await waitPage(2,30);
+    await search.getByRole('combobox',{name:'Base Model',exact:true}).selectOption(''); await waitPage(1,30);
+    await next.click(); await waitPage(2,30);
+    await cards.first().click(); await search.locator('.pc-civitai-author').click(); await waitPage(1,30);
+    assert.equal(await search.getByRole('combobox',{name:'検索対象',exact:true}).inputValue(),'Users');
+    await next.click(); await waitPage(2,30);
+    // A failed page request leaves both the old cards and navigation intact.
+    await page.evaluate(()=>window.failSearch=true); await next.click();
+    const failure=page.getByRole('dialog',{name:'取得に失敗しました',exact:true});
+    await failure.waitFor(); await page.keyboard.press('Escape'); await waitPage(2,30);
+    // A second page click is ignored synchronously; a new search supersedes the pending page.
+    await page.evaluate(()=>{window.deferSearch=true;window.releaseSearch=null;document.querySelector('.pc-civitai-pagination button:last-child').click();document.querySelector('.pc-civitai-pagination button:last-child').click();});
+    await page.waitForFunction(()=>window.releaseSearch);
+    assert.equal(await pager.locator('span').textContent(),'2ページ · 30件表示','a pending page retains the last successful page number');
+    assert.match(await cards.first().textContent(),/Model 31/);
+    assert.equal(await next.isDisabled(),true); assert.equal(await previous.isDisabled(),true);
+    const pending=await page.evaluate(()=>window.calls.filter(call=>call.path.includes('/search?')).length);
+    await search.getByRole('searchbox',{name:'検索語'}).fill('newer'); await search.getByRole('searchbox',{name:'検索語'}).press('Enter'); await waitPage(1,30);
+    await page.evaluate(()=>window.releaseSearch());
+    assert.equal(await page.evaluate(()=>window.calls.filter(call=>call.path.includes('/search?')).length),pending+1,'double-click does not enqueue a duplicate page');
+    assert.match(await cards.first().textContent(),/newer/); await waitPage(1,30);
+    await page.evaluate(()=>window.emptyPage=true); await next.click(); await waitPage(2,0); assert.equal(await next.isDisabled(),false);
+    await search.getByText('このページには表示できるモデルがありません。',{exact:true}).waitFor();
+    await next.click(); await waitPage(3,5);
+    assert.equal(await search.evaluate(node=>node.scrollWidth<=node.clientWidth),true);
+    await page.screenshot({path:resolve(screenshots,'pagination-420.png')});
+    await previous.click(); await waitPage(2,0); await page.evaluate(()=>window.failSearchAuth=true); await next.click();
+    await page.getByRole('dialog',{name:'検索に失敗しました',exact:true}).waitFor(); await page.keyboard.press('Escape'); assert.equal(await pager.isVisible(),false,'red authentication gate hides pagination');
+    assert.deepEqual(errors,[]); await page.close();
+}
 async function verifyOwnership() {
     const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
     const errors = []; page.on('pageerror', error => errors.push(error.message));
@@ -254,6 +314,7 @@ async function verifyAuthorSelectionAndDeletion() {
     assert.deepEqual(errors,[]);await page.close();
 }
 try {
+    await verifySearchPagination();
     await verifyOwnership();
     await verifyAuthorSelectionAndDeletion();
     const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
@@ -657,7 +718,7 @@ try {
     assert.equal(await search.getByRole('combobox',{name:'Category',exact:true}).inputValue(),'');
     assert.equal(await search.getByRole('combobox',{name:'Model Type',exact:true}).inputValue(),'Checkpoint');
     const normalizedInitial = await page.evaluate(()=>new URL(window.calls.filter(call=>call.path.includes('/search?')).at(-1).path,'http://fixture').searchParams.toString());
-    assert.match(normalizedInitial,/category=$/);assert.match(normalizedInitial,/model_type=Checkpoint/);assert.doesNotMatch(normalizedInitial,/Removed/);
+    assert.equal(new URLSearchParams(normalizedInitial).get('category'),'');assert.match(normalizedInitial,/model_type=Checkpoint/);assert.doesNotMatch(normalizedInitial,/Removed/);
     await page.evaluate(()=>window.node.sceneCivitaiSearchCleanup());
     await page.evaluate(()=>{window.node=window.makeNode();window.node.properties.scene_civitai={category:'Style'};window.categoriesByHost={'civitai.red':['Style'],'civitai.com':['Concept']};window.modelTypesByHost={'civitai.com':['LORA']};window.open();}); await cards.first().waitFor();
     const beforeHostWait = await page.evaluate(()=>window.calls.filter(call=>call.path.includes('/search?')).length);

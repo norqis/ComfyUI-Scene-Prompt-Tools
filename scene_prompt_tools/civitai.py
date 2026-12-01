@@ -641,8 +641,10 @@ async def tags(query="", host="civitai.red", user_id="default"):
     return {"items": [item["name"] for item in data["items"] if isinstance(item, dict) and isinstance(item.get("name"), str)]}
 
 
-async def search(query, model_mode, sort="Most Downloaded", host="civitai.red", model_type="LORA", category="", user_id="default", search_type="Models"):
+async def search(query, model_mode, sort="Most Downloaded", host="civitai.red", model_type="LORA", category="", user_id="default", search_type="Models", offset=0):
     host = validate_host(host)
+    if type(offset) is not int or offset < 0:
+        raise ValueError("Civitai offset must be a nonnegative integer.")
     if search_type not in ("Models", "Users"):
         raise ValueError("Unsupported Civitai search_type.")
     if sort not in SORTS:
@@ -658,7 +660,7 @@ async def search(query, model_mode, sort="Most Downloaded", host="civitai.red", 
         filters.append("category.name = " + json.dumps(category))
     if search_type == "Users" and query:
         filters.append("user.username = " + json.dumps(query))
-    request = {"indexUid": "models_v9", "q": query if search_type == "Models" else "", "filter": " AND ".join(filters), "limit": 30,
+    request = {"indexUid": "models_v9", "q": query if search_type == "Models" else "", "filter": " AND ".join(filters), "limit": 31, "offset": offset,
                "attributesToRetrieve": ["id", "metrics", "createdAt", "lastVersionAt"]}
     sort_fields = {"Highest Rated": "metrics.thumbsUpCount", "Most Downloaded": "metrics.downloadCount",
                    "Most Liked": "metrics.favoriteCount", "Most Collected": "metrics.collectedCount", "Newest": "createdAt"}
@@ -667,12 +669,13 @@ async def search(query, model_mode, sort="Most Downloaded", host="civitai.red", 
     result = await _site_search(request, host, token)
     if not isinstance(result.get("hits"), list):
         raise ServiceError("Civitai returned invalid search hits.")
+    page = {"query": query, "sort": sort, "offset": offset, "next_offset": offset + 30 if len(result["hits"]) > 30 else None}
     ranked = {}
     for hit in result["hits"][:30]:
         if isinstance(hit, dict) and type(hit.get("id")) is int and hit["id"] > 0:
             ranked.setdefault(hit["id"], hit)
     if not ranked:
-        return {"items": [], "query": query, "sort": sort}
+        return {"items": [], **page}
     data = await api_get("/api/v1/models", {"ids": list(ranked), "limit": 30, "nsfw": "true"}, host=host, token=token)
     if not isinstance(data, dict) or not isinstance(data.get("items"), list):
         raise ServiceError("Civitai returned an invalid search response.")
@@ -716,7 +719,7 @@ async def search(query, model_mode, sort="Most Downloaded", host="civitai.red", 
             if version is not None:
                 _positive_ids(model.get("id"), version.get("id"))
                 items.append({**_presentation(model, version, host, hit), "installable": False})
-    return {"items": items, "query": query, "sort": sort}
+    return {"items": items, **page}
 
 class DownloadAccessError(ServiceError):
     def __init__(self, message, code="civitai_auth_required"):

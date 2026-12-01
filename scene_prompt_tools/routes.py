@@ -710,7 +710,7 @@ def define_routes():
         from .civitai import ServiceError, search, download, owned, by_hash, descriptions, gallery, details, image_details, options, tags, directories
         try:
             if operation == "search":
-                result = await search(request.query.get("query", ""), request.query.get("model_mode", "Illustrious"), request.query.get("sort", "Most Downloaded"), host=request.query.get("host", "civitai.red"), model_type=request.query.get("model_type", "LORA"), category=request.query.get("category", ""), user_id=_request_user_id(request), search_type=request.query.get("search_type", "Models"))
+                result = await search(request.query.get("query", ""), request.query.get("model_mode", "Illustrious"), request.query.get("sort", "Most Downloaded"), host=request.query.get("host", "civitai.red"), model_type=request.query.get("model_type", "LORA"), category=request.query.get("category", ""), user_id=_request_user_id(request), search_type=request.query.get("search_type", "Models"), offset=int(request.query.get("offset", "0")))
             elif operation == "by_hash":
                 result = await by_hash(request.query.get("sha256", ""), user_id=_request_user_id(request))
             elif operation == "descriptions":

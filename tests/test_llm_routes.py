@@ -406,13 +406,23 @@ class LlmRoutesTest(unittest.IsolatedAsyncioTestCase):
                         request.query = {"query": "hat", "model_mode": "Anima", "sort": "Highest Rated"}
                         with mock.patch.object(civitai, "search", return_value={"items": []}) as search:
                             self.assertEqual((await registered[("GET", "/scene_prompt/civitai/search")](request))["payload"], {"items": []})
-                            search.assert_awaited_once_with("hat", "Anima", "Highest Rated", host="civitai.red", model_type="LORA", category="", user_id=request.user_id, search_type="Models")
+                            search.assert_awaited_once_with("hat", "Anima", "Highest Rated", host="civitai.red", model_type="LORA", category="", user_id=request.user_id, search_type="Models", offset=0)
                             request.query["host"] = "civitai.com"
                             await registered[("GET", "/scene_prompt/civitai/search")](request)
                             self.assertEqual(search.await_args.kwargs["host"], "civitai.com")
                             request.query["search_type"] = "Users"
                             await registered[("GET", "/scene_prompt/civitai/search")](request)
                             self.assertEqual(search.await_args.kwargs["search_type"], "Users")
+                            request.query["offset"] = "30"
+                            await registered[("GET", "/scene_prompt/civitai/search")](request)
+                            self.assertEqual(search.await_args.kwargs["offset"], 30)
+                        request.query.pop("offset")
+                        for offset in ("-1", "1.5", "bad"):
+                            request.query["offset"] = offset
+                            with mock.patch.object(civitai, "_site_search") as upstream:
+                                self.assertEqual((await registered[("GET", "/scene_prompt/civitai/search")](request))["status"], 400)
+                                upstream.assert_not_called()
+                        request.query.pop("offset")
                         request.query["search_type"] = "Unknown"
                         self.assertEqual((await registered[("GET", "/scene_prompt/civitai/search")](request))["status"], 400)
                         request.payload = {"model_id": 1, "version_id": 2, "file_id": 3, "model_mode": "Anima"}

@@ -350,7 +350,7 @@ NODE_CLASS_MAPPINGS = {"TestSceneTextImage": TestSceneTextImage, "TestScenePause
         if (path.endsWith("/select_loras")) return route.fulfill({ json: { selected: [{ model_id: runtimeCandidate.model_id, version_id: runtimeCandidate.version_id, file_id: runtimeCandidate.file_id }] } });
         throw new Error(`Unexpected LLM runtime request ${path}`);
     });
-    let nativeCivitaiGallery = false, nativeProgressDownload, nativeDownloadName;
+    let nativeCivitaiGallery = false, nativeCivitaiPagination = false, nativeProgressDownload, nativeDownloadName;
     await page.route("**/scene_prompt/civitai/**", async (route) => {
         const path = new URL(route.request().url()).pathname.replace(/^\/api/u, "");
         if (path.endsWith("/settings")) { settingsRequests.push(path); return route.continue(); }
@@ -365,11 +365,13 @@ NODE_CLASS_MAPPINGS = {"TestSceneTextImage": TestSceneTextImage, "TestScenePause
         if (path.endsWith("/image")) return route.fulfill({ json: { resources:[{name:"Native resource",type:"LORA",strength:0.7}],prompt:"native image positive",negative_prompt:"native image negative",tags:null,other:{seed:1} } });
         llmRequests.push({ path, body: route.request().method() === "POST" ? route.request().postDataJSON() : null });
         if (path.endsWith("/search")) {
+            const offset = Number(new URL(route.request().url()).searchParams.get("offset") || 0);
+            llmRequests.at(-1).offset = offset;
             const preview = 'data:image/svg+xml,%3Csvg xmlns="http://www.w3.org/2000/svg" width="300" height="400"%3E%3Crect width="300" height="400" fill="%23366387"/%3E%3Ccircle cx="150" cy="160" r="80" fill="%23b3d9c4"/%3E%3C/svg%3E';
-            const items = nativeCivitaiGallery ? Array.from({length:12}, (_, index) => ({ ...runtimeCandidate, model_id:100+index, name:'Native LoRA '+(index+1), image_url:preview,
+            const items = nativeCivitaiGallery ? Array.from({length:nativeCivitaiPagination ? Math.min(30,65-offset) : 12}, (_, index) => ({ ...runtimeCandidate, model_id:100+offset+index, name:'Native LoRA '+(offset+index+1), image_url:preview,
                 gallery:[{url:preview,width:300,height:400},{url:preview,width:300,height:400},{url:preview,width:300,height:400}], description:'<p>Native model description</p>',
                 creator_name:'Native Author', updated_at:'2026-11-15T12:00:00Z', version_description:'Native version notes', published_at:'2026-08-02', model_stats:{downloadCount:90}, version_stats:{downloadCount:12} })) : [runtimeCandidate];
-            return route.fulfill({ json: { items, query: "hat", sort: "Most Downloaded" } });
+            return route.fulfill({ json: { items, query: "hat", sort: "Most Downloaded", offset, next_offset: nativeCivitaiPagination && offset + 30 < 65 ? offset + 30 : null } });
         }
         if (path.endsWith("/download")) {
             if (nativeProgressDownload) { nativeProgressDownload.started(route.request().postDataJSON()); await nativeProgressDownload.pending; }
@@ -2963,6 +2965,28 @@ window.__sceneSeedRuntimeTest = {
     assert.equal(await nativeSearch.locator('.pc-civitai-gallery img').count(),1);
     await nativeSearch.getByRole('button',{name:'戻る',exact:true}).click();
     assert.equal(llmRequests.length,nativeSearchRequests,'native Back makes no request');
+    const nativePagingStart = llmRequests.length;
+    nativeCivitaiPagination = true;
+    await nativeSearch.getByRole('button',{name:'検索',exact:true}).click();
+    const nativePager = nativeSearch.getByRole('navigation',{name:'検索結果のページ'});
+    await nativePager.getByText('1ページ · 30件表示',{exact:true}).waitFor();
+    await nativePager.getByRole('button',{name:'次へ',exact:true}).click();
+    await nativePager.getByText('2ページ · 30件表示',{exact:true}).waitFor();
+    assert.match(await nativeSearch.locator('.pc-civitai-card').first().textContent(),/Native LoRA 31/);
+    await nativeSearch.locator('.pc-civitai-card').first().click();
+    assert.equal(await nativePager.isVisible(),false);
+    await nativeSearch.getByRole('button',{name:'戻る',exact:true}).click();
+    await nativePager.getByText('2ページ · 30件表示',{exact:true}).waitFor();
+    await nativePager.getByRole('button',{name:'次へ',exact:true}).click();
+    await nativePager.getByText('3ページ · 5件表示',{exact:true}).waitFor();
+    assert.equal(await nativePager.getByRole('button',{name:'次へ',exact:true}).isDisabled(),true);
+    await nativePager.getByRole('button',{name:'前へ',exact:true}).click();
+    await nativePager.getByText('2ページ · 30件表示',{exact:true}).waitFor();
+    nativeCivitaiPagination = false;
+    await nativeSearch.getByRole('button',{name:'検索',exact:true}).click();
+    await nativePager.getByText('1ページ · 12件表示',{exact:true}).waitFor();
+    const nativePagingRequests = llmRequests.slice(nativePagingStart);
+    assert.deepEqual(nativePagingRequests.map(({path,offset})=>({path,offset})), [0,30,60,30,0].map(offset=>({path:'/scene_prompt/civitai/search',offset})), 'native paging issues exactly five ordered searches; detail Back adds no request');
     const nativeBeforeAcquire = await page.evaluate(id=>{const node=window.app.graph.getNodeById(id);return JSON.stringify({values:node.serialize().widgets_values,properties:node.properties});},queryOnlyLora);
     await nativeSearch.locator('.pc-civitai-card').first().click();
     await nativeSearch.getByRole('button',{name:'取得',exact:true}).click();
@@ -3011,7 +3035,7 @@ window.__sceneSeedRuntimeTest = {
     assert.equal(await page.evaluate(id=>window.app.graph.getNodeById(id).properties.scene_civitai.lora_name,queryOnlyLora),runtimeCandidate.lora_name,'manual selection retains provenance history');
     await page.keyboard.press('Escape');
     nativeCivitaiGallery = false;
-    assert.equal(llmRequests.length-servicesBeforeSettings,3,'download-only and download-select each add one request; reopening the picker never repeats Civitai search');
+    assert.equal(llmRequests.length-servicesBeforeSettings-nativePagingRequests.length,3,'download-only and download-select each add one request; reopening the picker never repeats Civitai search');
     assert.equal(llmRequests.filter(request=>request.path.endsWith('/generate')).length,generationsBeforeSettings,'settings never request inference');
     assert(settingsRequests.includes('/scene_prompt/llm/settings'));
     assert(!settingsRequests.includes('/scene_prompt/civitai/settings'));
