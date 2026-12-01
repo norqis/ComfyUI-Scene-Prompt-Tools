@@ -63,6 +63,10 @@ export function injectStyle() {
         .pc-civitai-directory-list[hidden] { display: none; }
         .pc-civitai-directory-option { padding: 6px 10px; white-space: pre; cursor: pointer; }
         .pc-civitai-directory-option:hover, .pc-civitai-directory-option[aria-selected=true] { background: #354f70; }
+        .pc-civitai-dialog .pc-civitai-filename-label { margin-bottom: 4px; justify-content: flex-start; gap: 4px; }
+        .pc-civitai-dialog input[name=filename] { width: 100%; min-width: 0; box-sizing: border-box; }
+        .pc-civitai-filename-error { color: #ff8585; }
+        .pc-civitai-dialog input[name=filename][aria-invalid=true] { border-color: #ff8585; }
         .pc-civitai-download-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; margin-top: 20px; }
         .pc-civitai-error { color: #ffb0a7; }
         .pc-button.pc-civitai-delete { color: #ffb0a7; border-color: #ba4d47; }
@@ -156,7 +160,7 @@ export function injectStyle() {
             background: #373d47;
         }
         .pc-lora-dialog .pc-button:disabled, .pc-lora-dialog .pc-button:disabled:hover,
-        .pc-civitai-directory input:disabled {
+        .pc-civitai-directory input:disabled, .pc-civitai-dialog input[name=filename]:disabled {
             background: #303238; border-color: #4a4d53; color: #858993; cursor: default; opacity: .65;
         }
         .pc-button.pc-danger {

@@ -267,6 +267,33 @@ function openCivitaiDownload({ api, item, isCurrent, acquire, onStale }) {
         toggle = element("button", "▼", "pc-button"), list = element("div", undefined, "pc-civitai-directory-list"), status = element("p", "保存先を読み込み中…"),
         actions = element("div", undefined, "pc-civitai-download-actions"), download = element("button", "取得", "pc-button"), select = element("button", "取得して選択", "pc-button");
     const path = String(item.lora_name || "").replaceAll("\\", "/");
+    const filenameLabel = element("label", "ファイル名（.safetensors を含む）", "pc-civitai-filename-label"), filenameInput = element("input"),
+        filenameError = element("p", "", "pc-civitai-filename-error"), required = element("span", " *", "pc-required-star");
+    filenameInput.type = "text"; filenameInput.name = "filename"; filenameInput.required = true; filenameInput.spellcheck = false; filenameInput.setAttribute("aria-invalid", "false");
+    filenameInput.setAttribute("autocorrect", "off"); filenameInput.setAttribute("autocapitalize", "none");
+    filenameInput.id = `pc-civitai-filename-${++settingsModalID}`; filenameLabel.htmlFor = filenameInput.id;
+    filenameInput.value = path && (item.acquired || item.owned) ? path.slice(path.lastIndexOf("/") + 1) : item.file_name;
+    required.setAttribute("aria-hidden", "true"); filenameLabel.append(required);
+    filenameError.id = `${filenameInput.id}-error`; filenameError.hidden = true;
+    let filenameEdited = false;
+    function filenameMessage(name) {
+        const extension = ".safetensors";
+        if (!name.toLowerCase().endsWith(extension) || /^[.]*$/u.test(name.slice(0, -extension.length))) return "名前と拡張子 .safetensors を入力してください。";
+        if (/[<>:"/\\|?*\x00-\x1f]/u.test(name) || /[. ]$/u.test(name) || /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³]) *(?:\.|$)/iu.test(name)) return "保存できるファイル名を入力してください。パスや禁止文字・予約名は使えません。";
+        if (/[\uD800-\uDFFF]/u.test(name)) return "ファイル名に無効な文字が含まれています。";
+        return name.length > 255 ? "ファイル名は拡張子を含めて255文字以内にしてください（絵文字などは2文字分）。" : "";
+    }
+    function validateFilename(name) {
+        const message = filenameMessage(name);
+        filenameInput.setCustomValidity(message); filenameInput.setAttribute("aria-invalid", String(Boolean(message)));
+        filenameError.textContent = message; filenameError.hidden = !message;
+        if (message) filenameInput.setAttribute("aria-describedby", filenameError.id); else filenameInput.removeAttribute("aria-describedby");
+        return !message;
+    }
+    filenameInput.addEventListener("input", () => {
+        filenameEdited = true; filenameInput.setCustomValidity(""); filenameInput.setAttribute("aria-invalid", "false"); filenameInput.removeAttribute("aria-describedby"); filenameError.hidden = true;
+    });
+    filenameInput.addEventListener("blur", () => { if (filenameEdited) validateFilename(filenameInput.value); });
     input.value = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : item.acquired ? "" : "llm";
     input.setAttribute("role", "combobox"); input.setAttribute("aria-label", "保存先"); input.setAttribute("aria-expanded", "false"); input.setAttribute("aria-autocomplete", "list");
     list.id = `pc-civitai-directories-${++settingsModalID}`; list.setAttribute("role", "listbox"); list.hidden = true; input.setAttribute("aria-controls", list.id);
@@ -322,17 +349,18 @@ function openCivitaiDownload({ api, item, isCurrent, acquire, onStale }) {
             transferred.textContent = received >= total ? "100% · 確認・保存中…" : `${Math.floor(received / total * 100)}% · ${bytes(received)} / ${bytes(total)}`;
         } else { progress.removeAttribute("value"); transferred.textContent = `${bytes(received)} 取得済み`; }
     }
-    async function run(apply, directory = input.value, existingAction = "ask", existingName = "") {
+    async function run(apply, directory = input.value, filename = filenameInput.value, existingAction = "ask", existingName = "") {
         if (busy || !current()) return;
+        if (!validateFilename(filename)) { filenameInput.reportValidity(); return; }
         popup(false); busy = true; modal.setBusy(true);
-        download.disabled = select.disabled = input.disabled = toggle.disabled = true; status.textContent = "取得中…";
+        download.disabled = select.disabled = input.disabled = filenameInput.disabled = toggle.disabled = true; status.textContent = "取得中…";
         let failure, acquired;
         updateProgress({ received: 0, total: null });
-        try { acquired = await acquire({ apply, directory, existingAction, existingName, isCurrent: current, onProgress: updateProgress }); }
+        try { acquired = await acquire({ apply, directory, filename, existingAction, existingName, isCurrent: current, onProgress: updateProgress }); }
         catch (error) { failure = error; }
         finally {
             busy = false; modal.setBusy(false);
-            download.disabled = select.disabled = input.disabled = toggle.disabled = false;
+            download.disabled = select.disabled = input.disabled = filenameInput.disabled = toggle.disabled = false;
         }
         if (!current() || acquired === false) { modal.dismiss(); onStale?.(); return; }
         if (failure?.code === "civitai_file_exists" && failure.existing_name) {
@@ -342,16 +370,16 @@ function openCivitaiDownload({ api, item, isCurrent, acquire, onStale }) {
             const actions = element("div", undefined, "pc-civitai-download-actions");
             for (const [label, action, shouldApply] of [["キャンセル", null, false], ["選択のみ", "select", true], ["再取得", "replace", apply]]) {
                 const button = element("button", label, "pc-button");
-                button.onclick = () => { confirmation.dismiss(); if (action && current()) void run(shouldApply, directory, action, failure.existing_name); };
+                button.onclick = () => { confirmation.dismiss(); if (action && current()) void run(shouldApply, directory, filename, action, failure.existing_name); };
                 actions.append(button);
             }
             confirmation.dialog.append(actions);
         }
-        else if (failure) showCivitaiRequestError(failure, { api, host: item.downloadHost, query: item.name, retry: () => run(apply, directory, existingAction, existingName), isCurrent: current });
+        else if (failure) showCivitaiRequestError(failure, { api, host: item.downloadHost, query: item.name, retry: () => run(apply, directory, filename, existingAction, existingName), isCurrent: current });
         else modal.dismiss();
     }
     download.onclick = () => void run(false); select.onclick = () => void run(true);
-    combo.append(input, toggle, list); label.append(combo); actions.append(download, select); modal.dialog.append(label, status, progress, transferred, actions); input.focus(); void load(); return modal;
+    combo.append(input, toggle, list); label.append(combo); actions.append(download, select); modal.dialog.append(label, filenameLabel, filenameInput, filenameError, status, progress, transferred, actions); input.focus(); void load(); return modal;
 }
 export function openCivitaiDelete({ api, item, owner, onDeleted, isCurrent = () => true }) {
     const modal = openModal("LoRAを削除"), status = element("p", "", "pc-civitai-status");
@@ -678,7 +706,7 @@ export function openCivitaiSearch({ node, api, refresh, onAcquired, getCatalog, 
             }),
             onChoose: item.installable === false ? null : () => {
                 openCivitaiDownload({ api, item: { ...item, downloadHost: view.snapshot.host }, isCurrent: ownsAction, onStale: () => modal.dismiss(),
-                    acquire: async ({ apply, directory, existingAction, existingName, isCurrent, onProgress }) => {
+                    acquire: async ({ apply, directory, filename, existingAction, existingName, isCurrent, onProgress }) => {
                         if (downloadBusy) return false;
                         const graph = node.graph, lora = value(node, "lora_name"), current = captureTarget({ node, graph, ownerGraph: graph }, activeGraph);
                         downloadBusy = true; ownershipRequest?.abort(); ownershipStatus.textContent = "";
@@ -689,7 +717,7 @@ export function openCivitaiSearch({ node, api, refresh, onAcquired, getCatalog, 
                             api.addEventListener("scene_prompt_civitai_download_progress", listener);
                             let downloaded;
                             try {
-                                downloaded = await requestJSON(api, "/scene_prompt/civitai/download", { model_id: item.model_id, version_id: item.version_id, file_id: item.file_id, model_mode: applyMode, host: view.snapshot.host, directory, existing_action: existingAction, existing_name: existingName, client_id: api.clientId || "", download_id: downloadID });
+                                downloaded = await requestJSON(api, "/scene_prompt/civitai/download", { model_id: item.model_id, version_id: item.version_id, file_id: item.file_id, model_mode: applyMode, host: view.snapshot.host, directory, filename, existing_action: existingAction, existing_name: existingName, client_id: api.clientId || "", download_id: downloadID });
                             } finally { api.removeEventListener("scene_prompt_civitai_download_progress", listener); }
                             if (!isCurrent() || !current() || value(node, "lora_name") !== lora) return false;
                             if (!downloaded.lora_name || !downloaded.candidate && existingAction !== "select") throw new Error("Civitai取得結果が無効です。");

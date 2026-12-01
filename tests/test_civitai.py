@@ -648,6 +648,87 @@ class CivitaiHttpTest(llm_fixture.HttpFixture):
             raise RuntimeError("websocket closed")
         self.assertTrue((await civitai.download(identity, "Illustrious", directory="offline-progress", progress=offline))["lora_name"])
 
+    async def test_explicit_filename_overrides_metadata_and_header_and_survives_manual_rename(self):
+        ids = {"model_id": 1, "version_id": 2, "file_id": 3}
+        self.version["files"][0]["name"] = "x" * 343 + ".safetensors"
+        self.download_headers = {"Content-Disposition": 'attachment; filename="Header.safetensors"'}
+        result = await civitai.download(ids, "Illustrious", directory="custom/nested", filename="衣装 😀.safetensors")
+        path = self.root / "custom/nested/衣装 😀.safetensors"
+        self.assertEqual(result["lora_name"], civitai.canonical_lora_name("custom/nested/衣装 😀.safetensors"))
+        self.assertEqual(result["candidate"]["file_name"], self.version["files"][0]["name"], "distribution metadata stays intact")
+        self.assertEqual(path.read_bytes(), self.content)
+        manifest = json.loads((self.root / "llm/manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["1-2-3"]["lora_name"], "custom/nested/衣装 😀.safetensors")
+        for name in ("衣装 😀.safetensors", "手動改名.safetensors"):
+            if path.name != name:
+                path = path.rename(path.with_name(name))
+            matches = (await civitai.owned([result["candidate"]]))["items"]
+            self.assertEqual(matches, [{"sha256": self.sha, "owned": True, "lora_name": path.relative_to(self.root).as_posix(),
+                                       "file_revision": ":".join(map(str, lora_metadata.file_signature(path)))}])
+        # Legacy callers still use a valid header even if metadata exceeds the component limit.
+        legacy = await civitai.download(ids, "Illustrious", directory="legacy")
+        self.assertEqual(Path(legacy["lora_name"]).name, "Header.safetensors")
+        self.version["files"][0]["name"] = "Default.safetensors"
+        explicit_default = await civitai.download(ids, "Illustrious", directory="default", filename="Default.safetensors")
+        self.assertEqual(Path(explicit_default["lora_name"]).name, "Default.safetensors")
+        before = self.download_calls
+        await civitai.download(ids, "Illustrious", directory="default", filename="Default.safetensors")
+        self.assertEqual(self.download_calls, before, "exact explicit target reuses matching content")
+        other = await civitai.download(ids, "Illustrious", directory="default", filename="Other.safetensors")
+        self.assertEqual(Path(other["lora_name"]).name, "Other.safetensors", "manifest cannot override the requested name")
+        self.assertEqual(self.download_calls, before + 1)
+
+    async def test_explicit_filename_validation_precedes_auth_http_and_filesystem_changes(self):
+        ids = {"model_id": 1, "version_id": 2, "file_id": 3}
+        invalid = ["", " ", ".safetensors", ".SAFETENSORS", "..safetensors", 123, [], "../bad.safetensors", "a/b.safetensors", "a\\b.safetensors", "CON.safetensors", "CON .safetensors",
+                   "COM1.safetensors", "LPT¹.safetensors", "bad?.safetensors", "bad\x00.safetensors", "bad.safetensors ", "bad.txt",
+                   "x" * 244 + ".safetensors", "😀" * 122 + ".safetensors", "\ud800.safetensors", "\udfff.safetensors"]
+        before = list(self.root.rglob("*"))
+        with mock.patch.object(civitai, "_token", side_effect=AssertionError("invalid filename reached authentication")):
+            for name in invalid:
+                with self.subTest(name=repr(name)), self.assertRaisesRegex(ValueError, "filename"):
+                    await civitai.download(ids, "Illustrious", directory="must/not/exist", filename=name)
+        self.assertEqual(self.api_requests, [])
+        self.assertEqual(list(self.root.rglob("*")), before)
+        self.assertEqual(civitai._validate_filename(".foo.safetensors"), ".foo.safetensors")
+        # Windows components measure UTF-16 code units; astral characters take two.
+        for name in ("x" * 243 + ".safetensors", "😀" * 121 + "x.safetensors"):
+            self.assertEqual(len(name.encode("utf-16-le")) // 2, 255)
+            self.assertEqual(civitai._validate_filename(name), name)
+
+    async def test_explicit_collision_select_replace_confirm_only_the_requested_target(self):
+        ids = {"model_id": 1, "version_id": 2, "file_id": 3}
+        folder = self.root / "chosen"; folder.mkdir()
+        target = folder / "Custom.safetensors"; target.write_bytes(b"keep")
+        other = folder / "Other.safetensors"; other.write_bytes(b"other")
+        kwargs = {"directory": "chosen", "filename": target.name}
+        with self.assertRaises(civitai.DownloadExistsError) as conflict:
+            await civitai.download(ids, "Illustrious", existing_action="ask", **kwargs)
+        self.assertEqual(conflict.exception.existing_name, "chosen/Custom.safetensors")
+        self.assertEqual(target.read_bytes(), b"keep")
+        calls = self.download_calls
+        result = await civitai.download(ids, "Illustrious", existing_action="select", existing_name="chosen/Custom.safetensors", **kwargs)
+        self.assertIsNone(result["candidate"])
+        self.assertEqual(self.download_calls, calls)
+        for action in ("select", "replace"):
+            with mock.patch.object(civitai, "_token", side_effect=AssertionError("wrong confirmation reached authentication")), self.assertRaises(ValueError):
+                await civitai.download(ids, "Illustrious", existing_action=action, existing_name="chosen/Other.safetensors", **kwargs)
+        self.content = b"wrong hash"
+        with self.assertRaisesRegex(civitai.ServiceError, "SHA256"):
+            await civitai.download(ids, "Illustrious", existing_action="replace", existing_name="chosen/Custom.safetensors", **kwargs)
+        self.assertEqual(target.read_bytes(), b"keep")
+        self.assertFalse(list(folder.glob("*.part")))
+        self.content = b"safetensors-test-content"
+        self.download_headers = {"Content-Disposition": 'attachment; filename="Other.safetensors"'}
+        await civitai.download(ids, "Illustrious", existing_action="replace", existing_name="chosen/Custom.safetensors", **kwargs)
+        self.assertEqual(target.read_bytes(), self.content)
+        self.assertEqual(other.read_bytes(), b"other")
+        calls = self.download_calls
+        selected = await civitai.download(ids, "Illustrious", existing_action="select", existing_name="chosen/Custom.safetensors", **kwargs)
+        self.assertEqual(selected["lora_name"], civitai.canonical_lora_name("chosen/Custom.safetensors"))
+        self.assertTrue(selected["candidate"]["acquired"])
+        self.assertEqual(self.download_calls, calls)
+
     async def test_existing_file_ask_select_replace_and_final_header_authority(self):
         ids = {"model_id": 1, "version_id": 2, "file_id": 3}
         folder = self.root / "new"; folder.mkdir()
