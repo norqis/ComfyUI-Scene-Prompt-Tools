@@ -1620,7 +1620,7 @@ try {
     assert.equal(authorParameters.get('search_type'),'Users');assert.equal(authorParameters.get('query'),'Author 名前 "literal"');
     assert.equal(await loraDialog.count(),0,'production author bridge closes local details');
     const authorSearch=page.getByRole('dialog',{name:'Civitai Search',exact:true});
-    await authorSearch.getByText('該当するモデルはありません。',{exact:true}).waitFor();
+    await authorSearch.getByText('このページには表示できるモデルがありません。',{exact:true}).waitFor();
     assert.equal(await authorSearch.getByRole('combobox',{name:'検索対象',exact:true}).inputValue(),'Users');
     assert.equal(await authorSearch.getByRole('searchbox',{name:'検索語'}).inputValue(),'Author 名前 "literal"');
     await page.keyboard.press('Escape');

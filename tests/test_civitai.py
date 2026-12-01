@@ -95,7 +95,7 @@ class CivitaiHttpTest(llm_fixture.HttpFixture):
             if self.api_raw is not None:
                 return web.Response(text=self.api_raw, content_type="application/json", status=self.api_status)
             query = body["queries"][0]
-            result = {"facetDistribution": {"category.name": {"Style": 12, "Concept": 3}}} if query["limit"] == 0 else {"hits": self.site_hits if self.site_hits is not None else [{"id": self.model["id"], "metrics": self.model.get("stats", {})}]}
+            result = {"facetDistribution": {"category.name": {"Style": 12, "Concept": 3}}} if query["limit"] == 0 else {"hits": (self.site_hits if self.site_hits is not None else [{"id": self.model["id"], "metrics": self.model.get("stats", {})}])[query.get("offset", 0):query.get("offset", 0) + query["limit"]]}
             return web.json_response({"results": [result]}, status=self.api_status)
         if request.path == "/api/v1/enums":
             return web.json_response({"ModelType": ["Checkpoint", "LORA", "CLIP"]})
@@ -345,6 +345,61 @@ class CivitaiHttpTest(llm_fixture.HttpFixture):
         self.api_raw = None
         self.assertEqual(len((await civitai.search("cat", "Illustrious"))["items"]), 1)
 
+    async def test_search_pages_raw_hits_with_lookahead_and_ordered_hydration(self):
+        import copy
+        models = []
+        for model_id in range(1, 66):
+            model = copy.deepcopy(self.model)
+            model["id"] = model_id
+            model["modelVersions"][0]["baseModel"] = "Illustrious" if model_id == 45 else "Anima"
+            models.append(model)
+        self.site_hits = [{"id": model["id"]} for model in models]
+        self.hydrated_models = list(reversed(models))
+        for offset, count, next_offset in ((0, 30, 30), (30, 30, 60), (60, 5, None)):
+            result = await civitai.search("all", "", host="civitai.com", offset=offset, user_id="alice")
+            self.assertEqual([item["model_id"] for item in result["items"]], list(range(offset + 1, offset + count + 1)))
+            self.assertEqual((result["offset"], result["next_offset"]), (offset, next_offset))
+            self.assertEqual(self.ids_parameters[-1], [str(i) for i in range(offset + 1, offset + count + 1)])
+            request, authorization = self.site_requests[-1]
+            self.assertEqual((request["queries"][0]["offset"], request["queries"][0]["limit"]), (offset, 31))
+            self.assertEqual(self.model_requests[-1][0]["limit"], "30")
+            self.assertEqual(authorization, "Bearer fixture-search-key")
+        self.assertEqual((await civitai.search("all", "", offset=30))["items"][14]["base_model"], "Illustrious")
+        for host in civitai.HOSTS:
+            for offset in (0, 30):
+                await civitai.search('作者 "quoted"', "", "Most Liked", host=host, category="Style", user_id="bob", search_type="Users", offset=offset)
+                request, authorization = self.site_requests[-1]
+                query = request["queries"][0]
+                self.assertEqual((query["offset"], query["q"], query["sort"]), (offset, "", ["metrics.favoriteCount:desc"]))
+                self.assertIn('user.username = ' + json.dumps('作者 "quoted"'), query["filter"])
+                self.assertIn('category.name = "Style"', query["filter"])
+                self.assertNotIn("versions.baseModel", query["filter"])
+                self.assertEqual(authorization, "Bearer fixture-search-key")
+                self.assertEqual(self.model_requests[-1][0]["nsfw"], "true")
+                self.auth_token_mock.assert_called_with("bob")
+        # The same target is reachable in All beyond its first page and in a filtered search.
+        self.site_hits = [{"id": 45}]
+        self.assertEqual((await civitai.search("all", "Illustrious"))["items"][0]["model_id"], 45)
+        for count in (0, 30, 31):
+            self.site_hits = [{"id": i + 1} for i in range(count)]
+            before = len(self.model_requests)
+            result = await civitai.search("boundary", "", offset=0)
+            self.assertEqual(result["next_offset"], 30 if count == 31 else None)
+            self.assertEqual(len(self.model_requests) - before, int(count > 0))
+        # Missing REST records and normalized-out models do not hide following raw pages.
+        self.site_hits = [{"id": i + 1} for i in range(65)]
+        self.hydrated_models = []
+        result = await civitai.search("missing", "", offset=30)
+        self.assertEqual((result["items"], result["next_offset"]), ([], 60))
+        self.hydrated_models = [{**model, "availability": "Private"} for model in models]
+        result = await civitai.search("filtered", "", offset=30)
+        self.assertEqual((result["items"], result["next_offset"]), ([], 60))
+        before = len(self.site_requests), len(self.model_requests)
+        for invalid in (-1, True, 1.5, "30", None):
+            with self.subTest(offset=invalid), self.assertRaises(ValueError):
+                await civitai.search("bad", "", offset=invalid)
+        self.assertEqual((len(self.site_requests), len(self.model_requests)), before)
+
     async def test_search_sorts_version_file_image_alignment(self):
         self.model["modelVersions"].insert(0, {"id": 99, "baseModel": "Anima", "images": [{"url": "wrong-image"}], "files": []})
         for sort in civitai.SORTS:
@@ -357,7 +412,7 @@ class CivitaiHttpTest(llm_fixture.HttpFixture):
             self.assertEqual(params, {"ids": "1", "limit": "30", "nsfw": "true"})
             request = self.site_requests[-1][0]["queries"][0]
             self.assertEqual(request["q"], "cat")
-            self.assertEqual(request["limit"], 30)
+            self.assertEqual(request["limit"], 31)
             expected = {"Highest Rated": "metrics.thumbsUpCount:desc", "Most Downloaded": "metrics.downloadCount:desc", "Most Liked": "metrics.favoriteCount:desc", "Most Collected": "metrics.collectedCount:desc", "Newest": "createdAt:desc"}
             if sort == "Relevancy": self.assertNotIn("sort", request)
             else: self.assertEqual(request["sort"], [expected[sort]])
@@ -380,7 +435,7 @@ class CivitaiHttpTest(llm_fixture.HttpFixture):
                 self.assertIn('type = "LORA"', request["filter"])
                 self.assertIn('category.name = "Style"', request["filter"])
                 self.assertIn('versions.baseModel = "Illustrious XL"', request["filter"])
-                self.assertEqual(request["limit"], 30)
+                self.assertEqual(request["limit"], 31)
                 self.assertEqual(self.model_requests[-1][0]["nsfw"], "true")
                 self.assertEqual(self.model_requests[-1][1], "Bearer fixture-search-key")
         for search_type, query in [("Models", author), ("Users", "")]:

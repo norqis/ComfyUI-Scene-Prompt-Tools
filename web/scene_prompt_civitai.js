@@ -493,12 +493,12 @@ export function openCivitaiSearch({ node, api, refresh, onAcquired, getCatalog, 
     const generation = ++searchViewGeneration;
     searchViews.set(node, { ...cached, generation });
     let authRevision = 0, authRequest, gate = "checking";
-    let revision = 0, detailRevision = 0, currentResult = null, activeDetail = null, downloadBusy = false, searchRequest, optionsRequest, ownershipRequest;
+    let revision = 0, detailRevision = 0, currentResult = null, activeDetail = null, downloadBusy = false, searchBusy = false, searchRequest, optionsRequest, ownershipRequest;
     const hostOptions = new Map(Object.entries(cached?.hostOptions || {}));
     let gridPosition = cached?.gridPosition || { left: 0, top: 0, modal: 0 };
     function saveView() {
         if (searchViews.get(node)?.generation !== generation) return;
-        const result = currentResult ? structuredClone({ snapshot: currentResult.snapshot,
+        const result = currentResult ? structuredClone({ snapshot: currentResult.snapshot, offset: currentResult.offset, nextOffset: currentResult.nextOffset,
             items: currentResult.items.map(item => ({ ...item, gallery: (item.gallery || []).map(({ id, url, width, height, createdAt }) => ({ id, url, width, height, createdAt })) })) }) : null;
         searchViews.set(node, { generation, draft: snapshot(), lastSuccessfulResult: result, gridPosition: { ...gridPosition }, hostOptions: structuredClone(Object.fromEntries(hostOptions)) });
     }
@@ -567,8 +567,18 @@ export function openCivitaiSearch({ node, api, refresh, onAcquired, getCatalog, 
         return operation.promise;
     }
     const search = element("button", "検索", "pc-button"), status = element("p", "", "pc-civitai-status"), ownershipStatus = element("p", "", "pc-civitai-status pc-civitai-ownership-status"), list = element("div", undefined, "pc-civitai-results"), detail = element("div", undefined, "pc-civitai-detail");
+    const pager = element("nav", undefined, "pc-civitai-pagination"), previous = element("button", "前へ", "pc-button"), next = element("button", "次へ", "pc-button"), pageInfo = element("span");
+    pager.setAttribute("aria-label", "検索結果のページ"); pageInfo.setAttribute("aria-live", "polite"); previous.type = next.type = "button"; pager.append(previous, pageInfo, next);
+    function updatePager() {
+        pager.hidden = !currentResult || !detail.hidden || host.value === "civitai.red" && gate !== "configured";
+        previous.disabled = searchBusy || !currentResult || currentResult.offset === 0;
+        next.disabled = searchBusy || !currentResult || currentResult.nextOffset == null;
+        pageInfo.textContent = currentResult ? `${Math.floor(currentResult.offset / 30) + 1}ページ · ${currentResult.items.length}件表示` : "";
+    }
+    previous.onclick = () => { if (!previous.disabled) void load(currentResult.snapshot, Math.max(0, currentResult.offset - 30)); };
+    next.onclick = () => { if (!next.disabled) void load(currentResult.snapshot, currentResult.nextOffset); };
     status.setAttribute("role", "status"); ownershipStatus.setAttribute("aria-live", "polite"); detail.hidden = true;
-    controls.append(searchType, query, host, model, modelType, category, sort, search); modal.dialog.append(controls, status, ownershipStatus, list, detail);
+    controls.append(searchType, query, host, model, modelType, category, sort, search); modal.dialog.append(controls, status, ownershipStatus, pager, list, detail);
     const snapshot = () => Object.freeze({ search_type: searchType.value, query: query.value.trim(), sort: sort.value, host: host.value, model_mode: model.value, model_type: modelType.value, category: category.value.trim() });
     const authNotice = element("p", undefined, "pc-civitai-status"); controls.after(authNotice);
     const gateCurrent = () => modal.overlay.isConnected && searchViews.get(node)?.generation === generation;
@@ -576,10 +586,12 @@ export function openCivitaiSearch({ node, api, refresh, onAcquired, getCatalog, 
         const wasBlocked = gate !== "configured";
         gate = next; const blocked = host.value === "civitai.red" && gate !== "configured";
         search.disabled = blocked;
+        updatePager();
         authNotice.replaceChildren();
         if (!blocked) { if (detail.hidden) list.hidden = false; if (wasBlocked && currentResult) { currentResult.serial = revision; currentResult.scope = galleryScope(api); render(currentResult); } return; }
         revision++; detailRevision++; searchRequest?.abort(); ownershipRequest?.abort(); ownershipStatus.textContent = ""; currentResult?.scope.close(); observer.disconnect();
         controls.hidden = false; status.hidden = false; list.hidden = true; detail.hidden = true; detail.replaceChildren(); modal.setTitle("Civitai Search");
+        updatePager();
         searchHeader();
         if (gate === "missing") authNotice.textContent = 'civitai.redで検索するには認証が必要です。右上の「認証」からAPIキーを登録してください。';
         else if (gate === "checking") authNotice.textContent = "認証状態を確認中…";
@@ -622,6 +634,7 @@ export function openCivitaiSearch({ node, api, refresh, onAcquired, getCatalog, 
     function back(view, card, position) {
         detailRevision++; detail.replaceChildren(); detail.hidden = true; controls.hidden = false; list.hidden = false; status.hidden = ownershipStatus.hidden = false; modal.setTitle("Civitai Search");
         searchHeader();
+        updatePager();
         if (currentResult !== view) return;
         updateSelection(view);
         list.scrollLeft = position.left; list.scrollTop = position.top; modal.dialog.scrollTop = position.modal; card.focus({ preventScroll: true });
@@ -631,6 +644,7 @@ export function openCivitaiSearch({ node, api, refresh, onAcquired, getCatalog, 
         const position = { left: list.scrollLeft, top: list.scrollTop, modal: modal.dialog.scrollTop }, serial = ++detailRevision;
         gridPosition = position;
         controls.hidden = true; list.hidden = true; status.hidden = ownershipStatus.hidden = true; detail.hidden = false; modal.setTitle("Civitai Detail");
+        updatePager();
         authentication.hidden = true; backButton.hidden = false; backButton.onclick = () => back(view, card, position);
         const ownsAction = () => searchViews.get(node)?.generation === generation && modal.overlay.isConnected && currentResult === view && revision === view.serial && detailRevision === serial;
         const update = renderCivitaiDetail({ container: detail, item, host: view.snapshot.host, scope: view.scope, api, isCurrent: ownsAction,
@@ -760,9 +774,10 @@ export function openCivitaiSearch({ node, api, refresh, onAcquired, getCatalog, 
     }
     function render(view) {
         list.replaceChildren(); list.inert = false; observer.disconnect();
+        updatePager();
         const saved = node.properties?.scene_civitai;
         const selected = saved?.lora_name && saved.lora_name.replaceAll("\\", "/") === String(value(node, "lora_name")).replaceAll("\\", "/") ? saved : null;
-        if (!view.items.length) { list.append(element("p", "該当するモデルはありません。")); return; }
+        if (!view.items.length) { list.append(element("p", "このページには表示できるモデルがありません。")); return; }
         const selectedLabel = selected?.name || selected?.lora_name;
         if (selectedLabel && [selected.model_id, selected.version_id, selected.file_id].every((id) => Number.isSafeInteger(Number(id)) && Number(id) > 0) && !view.items.some(item => identity(item) === identity(selected))) status.textContent = `現在の選択（検索結果外）: ${selectedLabel}${selected.version_name ? ` · ${selected.version_name}` : ""}`;
         for (const [index, item] of view.items.entries()) {
@@ -794,36 +809,41 @@ export function openCivitaiSearch({ node, api, refresh, onAcquired, getCatalog, 
         void checkOwnership(view);
     }
     let searchIntent = 0;
-    async function load(requested) {
+    async function load(requested, offset = 0) {
         const intent = ++searchIntent, selectedHost = host.value, authSerial = authRevision, fromDetail = !detail.hidden;
+        searchBusy = true; updatePager();
         searchRequest?.abort(); ownershipRequest?.abort(); ownershipStatus.textContent = ""; list.inert = false;
         if (currentResult) { currentResult.serial = revision; observeMissingPreviews(); }
-        if (!await loadOptions() || intent !== searchIntent || !gateCurrent() || selectedHost !== host.value || authSerial !== authRevision) return;
-        const categories = hostOptions.get(selectedHost)?.categories || [];
-        setCategories(categories, category.value, Boolean(categories.length || selectedHost !== "civitai.red" || gate === "configured"));
-        requested ??= snapshot();
-        if (!gateCurrent() || (requested.host === "civitai.red" && gate !== "configured")) return;
-        const serial = ++revision; detailRevision++; searchRequest = new AbortController();
-        const ownsSearch = () => gateCurrent() && intent === searchIntent && selectedHost === host.value && authSerial === authRevision && serial === revision;
-        detail.replaceChildren(); detail.hidden = true; controls.hidden = false; list.hidden = false; status.hidden = ownershipStatus.hidden = false; modal.setTitle("Civitai Search"); status.textContent = "検索中…"; list.inert = true;
-        searchHeader();
-        if (fromDetail) query.focus();
         try {
-            const result = await requestJSON(api, `/scene_prompt/civitai/search?${new URLSearchParams(requested)}`, undefined, { signal: searchRequest.signal });
-            if (!ownsSearch()) return;
-            if (!Array.isArray(result.items)) throw new Error("API /scene_prompt/civitai/search · HTTP 200: 無効な検索応答です。");
-            currentResult?.scope.close(); observer.disconnect();
-            currentResult = { serial, snapshot: requested, items: result.items, scope: galleryScope(api) }; status.textContent = ""; render(currentResult); saveView();
-        } catch (error) {
-            if (ownsSearch()) {
-                status.textContent = currentResult ? "検索できませんでした。前の検索結果を表示しています。" : "検索できませんでした。";
-                if (currentResult) { currentResult.serial = serial; list.inert = false; observeMissingPreviews(); void checkOwnership(currentResult); }
-                if (error.status === 401) {
-                    setGate(requested.host === "civitai.red" ? "missing" : "configured"); let failedRevision = revision;
-                    showCivitaiRequestError(error, { api, host: requested.host, query: requested.query, title: "検索に失敗しました", onStatusChanged: data => { authenticationChanged(data); failedRevision = revision; }, retryLabel: "再検索", retry: () => { setGate("configured"); void load(requested); }, isCurrent: () => gateCurrent() && intent === searchIntent && selectedHost === host.value && failedRevision === revision });
-                } else showAPIError(error, requested.query, () => { if (ownsSearch()) void load(requested); });
+            if (!await loadOptions() || intent !== searchIntent || !gateCurrent() || selectedHost !== host.value || authSerial !== authRevision) return;
+            const categories = hostOptions.get(selectedHost)?.categories || [];
+            setCategories(categories, category.value, Boolean(categories.length || selectedHost !== "civitai.red" || gate === "configured"));
+            requested ??= snapshot();
+            if (!gateCurrent() || (requested.host === "civitai.red" && gate !== "configured")) return;
+            const serial = ++revision; detailRevision++; searchRequest = new AbortController();
+            const ownsSearch = () => gateCurrent() && intent === searchIntent && selectedHost === host.value && authSerial === authRevision && serial === revision;
+            detail.replaceChildren(); detail.hidden = true; controls.hidden = false; list.hidden = false; status.hidden = ownershipStatus.hidden = false; modal.setTitle("Civitai Search"); status.textContent = "検索中…"; list.inert = true;
+            searchHeader();
+            if (fromDetail) query.focus();
+            try {
+                const result = await requestJSON(api, `/scene_prompt/civitai/search?${new URLSearchParams({ ...requested, offset })}`, undefined, { signal: searchRequest.signal });
+                if (!ownsSearch()) return;
+                if (!Array.isArray(result.items)) throw new Error("API /scene_prompt/civitai/search · HTTP 200: 無効な検索応答です。");
+                currentResult?.scope.close(); observer.disconnect();
+                currentResult = { serial, snapshot: requested, offset, nextOffset: result.next_offset ?? null, items: result.items, scope: galleryScope(api) };
+                status.textContent = JSON.stringify(snapshot()) === JSON.stringify(requested) ? "" : "前回成功した条件の検索結果"; render(currentResult);
+                gridPosition = { left: 0, top: 0, modal: 0 }; list.scrollLeft = list.scrollTop = modal.dialog.scrollTop = 0; saveView();
+            } catch (error) {
+                if (ownsSearch()) {
+                    status.textContent = currentResult ? "検索できませんでした。前の検索結果を表示しています。" : "検索できませんでした。";
+                    if (currentResult) { currentResult.serial = serial; list.inert = false; observeMissingPreviews(); void checkOwnership(currentResult); }
+                    if (error.status === 401) {
+                        setGate(requested.host === "civitai.red" ? "missing" : "configured"); let failedRevision = revision;
+                        showCivitaiRequestError(error, { api, host: requested.host, query: requested.query, title: "検索に失敗しました", onStatusChanged: data => { authenticationChanged(data); failedRevision = revision; }, retryLabel: "再検索", retry: () => { setGate("configured"); void load(requested, offset); }, isCurrent: () => gateCurrent() && intent === searchIntent && selectedHost === host.value && failedRevision === revision });
+                    } else showAPIError(error, requested.query, () => { if (ownsSearch()) void load(requested, offset); });
+                }
             }
-        }
+        } finally { if (intent === searchIntent) { searchBusy = false; updatePager(); } }
     }
     search.onclick = () => void load(); for (const select of [searchType, sort, model, modelType, category]) select.onchange = () => void load();
     host.onchange = () => { searchRequest?.abort(); ownershipRequest?.abort(); ownershipStatus.textContent = ""; list.inert = false; if (currentResult) currentResult.serial = revision; optionsRequest?.abort(); void checkGate(() => void load()); };
@@ -831,7 +851,7 @@ export function openCivitaiSearch({ node, api, refresh, onAcquired, getCatalog, 
     query.focus();
     if (!initialSearch && cached?.lastSuccessfulResult) {
         const result = structuredClone(cached.lastSuccessfulResult);
-        currentResult = { serial: revision, snapshot: Object.freeze({ search_type: "Models", ...result.snapshot }), items: result.items, scope: galleryScope(api) };
+        currentResult = { serial: revision, snapshot: Object.freeze({ search_type: "Models", ...result.snapshot }), offset: result.offset || 0, nextOffset: result.nextOffset ?? null, items: result.items, scope: galleryScope(api) };
         if (JSON.stringify(snapshot()) !== JSON.stringify(currentResult.snapshot)) status.textContent = "前回成功した条件の検索結果";
     }
     void checkGate(() => {

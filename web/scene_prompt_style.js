@@ -33,6 +33,7 @@ export function injectStyle() {
         .pc-civitai-no-preview { display: grid; place-items: center; color: #aeb7c5; background: #292d35; }
         .pc-civitai-status:empty { display: none; }
         .pc-civitai-status { flex-shrink: 0; }
+        .pc-civitai-search-dialog > .pc-civitai-pagination { display: flex; align-items: center; justify-content: center; gap: 12px; flex-shrink: 0; padding: 4px 0 8px; }
         .pc-civitai-detail { overflow: auto; min-height: 0; }
         .pc-civitai-gallery { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
         .pc-civitai-gallery img { width: 100%; max-height: 48vh; object-fit: contain; }
