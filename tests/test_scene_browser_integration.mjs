@@ -3276,9 +3276,22 @@ try {
     const releases = await releaseCalls(closingPage);
     assert.equal(releases.length, 0, "pagehide preserves an accepted ordinary run for queued generation");
     await closingPage.close();
-    await page.route("**/scene_prompt/civitai/by-hash?*", (route) => route.fulfill({
+    const resourceRequestsBefore = await page.evaluate(()=>({
+        hashes:window.__scenePromptCalls.filter(call=>call.url.startsWith('/scene_prompt/models/hash?')||call.url.startsWith('/scene_prompt/civitai/by-hash?')).length,
+        executions:window.__scenePromptCalls.filter(call=>/\/scene_prompt\/(?:runs\/|gpu\/|llm\/(?:generate|begin)|civitai\/download)/u.test(call.url)).length,
+    }));
+    let resourceLookupMode = "found", pendingResourceDetail;
+    const resourceDetailRequests = [];
+    const resourceDetailFixture = { model_id: 12, version_id: 23, name: "Resource model details", version_name: "Resource version", model_type: "Checkpoint", gallery: [], creator_name: "Resource Author" };
+    await page.route("**/scene_prompt/civitai/details?*", (route) => {
+        resourceDetailRequests.push(new URL(route.request().url()));
+        if (pendingResourceDetail) { const receive = pendingResourceDetail; pendingResourceDetail = null; receive(route); return; }
+        return route.fulfill({ json: resourceDetailFixture });
+    });
+    await page.route("**/scene_prompt/civitai/by-hash?*", (route) => resourceLookupMode === "error" ? route.fulfill({status:503,json:{error:"resource lookup offline"}})
+        : resourceLookupMode === "missing" ? route.fulfill({json:{found:false,version:null}}) : route.fulfill({
         status: 200, contentType: "application/json",
-        body: JSON.stringify({ found: true, version: { id: 23, modelId: 12, name: "v1", model: { name: "Base Model" }, trainedWords: [] } }),
+        body: JSON.stringify({ found: true, version: { id: 23, modelId: resourceLookupMode === "invalid" ? 0 : 12, name: "v1", model: { name: "Base Model" }, trainedWords: [] } }),
     }));
     const resourceSetup = await page.evaluate(() => {
         const node = {
@@ -3389,6 +3402,7 @@ try {
     await page.waitForFunction(() => typeof window.__releaseResourceLoad === "function");
     await page.evaluate(() => window.__restoreResourceLoad());
     await resources.getByText("Expand のモデル: Anima").waitFor();
+    assert.equal(await page.evaluate(()=>window.__scenePromptCalls.filter(call=>call.url.startsWith('/scene_prompt/models/hash?')||call.url.startsWith('/scene_prompt/civitai/by-hash?')).length),resourceRequestsBefore.hashes,'opening generation info starts no hash lookup for any resource type');
     assert.equal(await resources.getByText("拡散モデル: anima.safetensors").count(), 1);
     assert.equal(await resources.getByText("CLIP: text-encoder.safetensors").count(), 1);
     assert.equal(await resources.getByText("VAE: vae.safetensors").count(), 1);
@@ -3414,15 +3428,40 @@ try {
     const inactiveVariant = loraCard.locator(".pc-resource-detail.pc-resource-unapplied");
     assert.equal(await inactiveVariant.evaluate((node) => getComputedStyle(node).color), "rgb(144, 150, 159)");
     assert.notEqual(await loraCard.locator(".pc-resource-detail:not(.pc-resource-unapplied)").first().evaluate((node) => getComputedStyle(node).color), "rgb(144, 150, 159)");
-    await loraCard.getByRole("button", { name: "Civitaiを確認" }).click();
-    await loraCard.getByRole("link", { name: "Civitaiで見る" }).waitFor();
+    const resourceDetail = page.getByRole("dialog", { name: "Civitai Detail", exact: true });
+    const resourceNodeBefore = await page.evaluate(() => JSON.stringify(window.__sceneResourceExpand.serialize()));
+    const loraResourceButton = loraCard.getByRole("button", { name: "Civitaiを確認" });
+    await loraResourceButton.scrollIntoViewIfNeeded();
+    await resources.evaluate(dialog => { window.__resourceParentDOM = dialog; window.__resourceParentScroll = dialog.scrollTop; });
+    await loraResourceButton.click();
+    await resourceDetail.getByText("Resource model details", { exact: true }).waitFor();
+    assert.deepEqual(resourceDetailRequests.map(url=>[url.searchParams.get('model_id'),url.searchParams.get('version_id')]),[["10","20"]],"one LoRA click directly opens the shared Detail with its cached exact IDs");
+    assert.equal(await resources.evaluate(dialog=>dialog.parentElement.inert),true);
+    assert.equal(await resourceDetail.evaluate(dialog=>dialog.parentElement.inert),false);
+    assert.equal(await resourceDetail.getByRole('button',{name:'選択する',exact:true}).count(),0,'resource Detail is view-only');
+    assert.equal(await resourceDetail.getByRole('button',{name:'削除',exact:true}).count(),0);
+    await resourceDetail.getByRole("button", { name: "戻る", exact: true }).click();
+    assert.deepEqual(await resources.evaluate(dialog=>({same:dialog===window.__resourceParentDOM,scroll:dialog.scrollTop===window.__resourceParentScroll,inert:dialog.parentElement.inert})),{same:true,scroll:true,inert:false});
+    assert.equal(await loraResourceButton.evaluate(button=>button===document.activeElement),true);
     assert.equal(await page.evaluate(() => window.__scenePromptCalls.filter((call) => call.url.startsWith("/scene_prompt/models/hash?")).length), 0,
         "opening the modal does not hash large diffusion models");
     const modelCard = resources.locator(".pc-resource-card").filter({ hasText: "anima.safetensors" });
-    await modelCard.getByRole("button", { name: "Civitaiを確認" }).click();
-    await modelCard.getByRole("link", { name: "Civitaiで見る" }).waitFor();
-    assert.equal(await modelCard.getByRole("link", { name: "Civitaiで見る" }).getAttribute("href"), "https://civitai.red/models/12?modelVersionId=23");
+    const modelResourceButton = modelCard.getByRole("button", { name: "Civitaiを確認" });
+    await modelResourceButton.click();
+    await resourceDetail.getByText("Resource model details", { exact: true }).waitFor();
+    assert.deepEqual(resourceDetailRequests.slice(-1).map(url=>[url.searchParams.get('model_id'),url.searchParams.get('version_id')]),[["12","23"]]);
     assert.equal(await page.evaluate(() => window.__scenePromptCalls.filter((call) => call.url.startsWith("/scene_prompt/models/hash?")).length), 1);
+    await page.keyboard.press("Escape");
+    assert.equal(await resourceDetail.count(),0,'Escape closes the child only');
+    assert.equal(await resources.evaluate(dialog=>dialog===window.__resourceParentDOM&&!dialog.parentElement.inert),true);
+    assert.equal(await modelResourceButton.evaluate(button=>button===document.activeElement),true);
+    await modelResourceButton.click(); await resourceDetail.getByText("Resource model details", { exact: true }).waitFor();
+    await resourceDetail.evaluate(dialog=>dialog.parentElement.click());
+    assert.equal(await resourceDetail.count(),0,'overlay dismissal closes the child only');
+    assert.equal(await modelResourceButton.evaluate(button=>button===document.activeElement),true);
+    assert.equal(await resources.getByRole('link',{name:'Civitaiで見る',exact:true}).count(),0,'resource cards no longer add an intermediate external link');
+    assert.equal(await page.evaluate(() => JSON.stringify(window.__sceneResourceExpand.serialize())),resourceNodeBefore,'viewing either resource type never changes the Expand settings');
+    const hashesBeforeCheckpoint = await page.evaluate(() => window.__scenePromptCalls.filter(call=>call.url.startsWith('/scene_prompt/models/hash?')).length);
     await page.keyboard.press("Escape");
     assert.equal(await resources.count(), 0);
     await page.evaluate(() => {
@@ -3431,15 +3470,74 @@ try {
     });
     const checkpointCard = resources.locator(".pc-resource-card").filter({ hasText: "illustration.safetensors" });
     await checkpointCard.getByText("出力: model / clip / vae").waitFor();
-    assert.equal(await page.evaluate(() => window.__scenePromptCalls.filter((call) => call.url.startsWith("/scene_prompt/models/hash?")).length), 1,
+    assert.equal(await page.evaluate(() => window.__scenePromptCalls.filter((call) => call.url.startsWith("/scene_prompt/models/hash?")).length), hashesBeforeCheckpoint,
         "checkpoint hashing also waits for its explicit confirmation");
     await checkpointCard.getByRole("button", { name: "Civitaiを確認" }).click();
-    await checkpointCard.getByRole("link", { name: "Civitaiで見る" }).waitFor();
-    assert.equal(await page.evaluate(() => window.__scenePromptCalls.filter((call) => call.url.startsWith("/scene_prompt/models/hash?")).length), 2);
+    await resourceDetail.getByText("Resource model details", { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => window.__scenePromptCalls.filter((call) => call.url.startsWith("/scene_prompt/models/hash?")).length), hashesBeforeCheckpoint+1);
+    assert.deepEqual(resourceDetailRequests.slice(-1).map(url=>[url.searchParams.get('model_id'),url.searchParams.get('version_id')]),[["12","23"]]);
+    await resourceDetail.getByRole('button',{name:'戻る',exact:true}).click();
     assert.equal(await page.evaluate(() => {
         const call = window.__scenePromptCalls.findLast((entry) => entry.url === "/scene_prompt/expand/resources");
         return JSON.parse(call.options.body).expand_node_id;
     }), "230", "resource discovery targets only the clicked Expand");
+    const checkpointButton = checkpointCard.getByRole('button',{name:'Civitaiを確認',exact:true});
+    for (const mode of ["missing", "invalid", "error"]) {
+        resourceLookupMode = mode;
+        const before = resourceDetailRequests.length;
+        await checkpointButton.click();
+        await checkpointCard.getByText(mode === "error" ? /HTTP 503: resource lookup offline$/u : "Civitaiに該当する情報がありません。",{exact:true}).waitFor();
+        assert.equal(resourceDetailRequests.length,before,'missing or invalid IDs never issue a Detail request');
+        assert.equal(await checkpointButton.isEnabled(),true,'failed lookups remain retryable');
+    }
+    resourceLookupMode = "found";
+    await page.route("**/scene_prompt/civitai/details?*",route=>route.fulfill({status:503,json:{error:"resource details offline"}}),{times:1});
+    await checkpointButton.click();
+    await resourceDetail.getByText(/HTTP 503: resource details offline$/u).waitFor();
+    assert.equal(await resources.evaluate(dialog=>dialog.parentElement.inert),true);
+    await resourceDetail.getByRole('button',{name:'再試行',exact:true}).click();
+    await resourceDetail.getByText('Resource model details',{exact:true}).waitFor();
+    await resourceDetail.getByRole('button',{name:'戻る',exact:true}).click();
+    // A pending hash belongs to its exact parent; closing/reopening cannot move it to the new parent.
+    await page.evaluate(()=>{window.__delayNextSceneModelHash=true;window.__oldResourceCleanup=window.__sceneResourceExpand.sceneExpandResourcesCleanup;});
+    await checkpointButton.click(); await page.waitForFunction(()=>window.__sceneModelHashDelayed());
+    await resources.getByRole('button',{name:'閉じる',exact:true}).click();
+    assert.equal(await page.evaluate(()=>window.__sceneResourceExpand.sceneExpandResourcesCleanup),null);
+    await page.evaluate(()=>window.__sceneResourceExpand.widgets.find(widget=>widget.sceneRole==='expand_resources').callback());
+    await checkpointButton.waitFor();
+    assert.equal(await page.evaluate(()=>window.__sceneResourceExpand.sceneExpandResourcesCleanup===window.__oldResourceCleanup),false);
+    const detailsBeforeLateHash=resourceDetailRequests.length;
+    await page.evaluate(()=>window.__releaseSceneModelHash()); await page.waitForTimeout(50);
+    assert.equal(resourceDetailRequests.length,detailsBeforeLateHash);
+    assert.equal(await resourceDetail.count(),0,'a late hash cannot open Detail above a newer parent');
+    // Another child makes the parent inert, suppressing an unrelated late lookup.
+    await page.evaluate(()=>window.__delayNextSceneModelHash=true);
+    await checkpointButton.click(); await page.waitForFunction(()=>window.__sceneModelHashDelayed());
+    await page.evaluate(async()=>{const {openModal}=await import('/extensions/scene-prompt/web/scene_prompt_civitai.js');window.__resourceOtherChild=openModal('Other resource child');});
+    await page.evaluate(()=>window.__releaseSceneModelHash()); await page.waitForTimeout(50);
+    assert.equal(resourceDetailRequests.length,detailsBeforeLateHash);
+    assert.equal(await resourceDetail.count(),0,'a late hash cannot open Detail while another child is active');
+    assert.equal(await checkpointCard.getByText('照合しています…',{exact:true}).count(),0,'a completed lookup does not retain its loading label');
+    const blockedReopen=await page.evaluate(async()=>{
+        const parent=document.querySelector('[aria-label="生成情報"]'),cleanup=window.__sceneResourceExpand.sceneExpandResourcesCleanup;
+        window.__resourceOtherChild.setBusy(true);
+        await window.__sceneResourceExpand.widgets.find(widget=>widget.sceneRole==='expand_resources').callback();
+        const result={same:document.querySelector('[aria-label="生成情報"]')===parent,ownership:window.__sceneResourceExpand.sceneExpandResourcesCleanup===cleanup,count:document.querySelectorAll('[aria-label="生成情報"]').length};
+        window.__resourceOtherChild.setBusy(false);window.__resourceOtherChild.dismiss();return result;
+    });
+    assert.deepEqual(blockedReopen,{same:true,ownership:true,count:1},'a rejected busy dismissal keeps ownership and suppresses duplicate parents');
+    // Parent dismissal aborts an in-flight Detail and late completion cannot replace a reopened parent.
+    const waitingDetail=new Promise(resolve=>pendingResourceDetail=resolve);
+    await checkpointButton.click(); const lateResourceDetail=await waitingDetail;
+    await resourceDetail.getByText('読み込み中…',{exact:true}).waitFor();
+    await page.evaluate(()=>window.__sceneResourceExpand.sceneExpandResourcesCleanup());
+    assert.equal(await resources.count(),0); assert.equal(await resourceDetail.count(),0);
+    await page.evaluate(()=>window.__sceneResourceExpand.widgets.find(widget=>widget.sceneRole==='expand_resources').callback());
+    await checkpointButton.waitFor();
+    await lateResourceDetail.fulfill({json:{...resourceDetailFixture,name:'late old resource'}}).catch(()=>{});
+    await page.waitForTimeout(50);
+    assert.equal(await resourceDetail.count(),0);
+    assert.equal(await resources.getByText('late old resource',{exact:true}).count(),0);
     await page.keyboard.press("Escape");
     await page.evaluate(() => {
         window.__sceneResourceResponse.model_mode = null;
@@ -3478,6 +3576,17 @@ try {
     await page.evaluate(() => window.__releaseSceneModelHash());
     await page.waitForTimeout(50);
     assert.equal(await resources.count(), 0, "a late hash response cannot reopen a removed node's modal");
+    assert.equal(await resourceDetail.count(),0);
+    await page.evaluate(()=>window.__sceneResourceExpand.widgets.find(widget=>widget.sceneRole==='expand_resources').callback());
+    await checkpointButton.waitFor();
+    const removedDetailPending=new Promise(resolve=>pendingResourceDetail=resolve);
+    await checkpointButton.click(); const removedDetailRoute=await removedDetailPending;
+    await page.evaluate(()=>window.__sceneResourceExpand.onRemoved());
+    assert.equal(await resources.count(),0); assert.equal(await resourceDetail.count(),0,'node removal also closes pending Detail descendants');
+    await removedDetailRoute.fulfill({json:resourceDetailFixture}).catch(()=>{});
+    await page.waitForTimeout(50);
+    assert.equal(await resourceDetail.count(),0);
+    assert.equal(await page.evaluate(()=>window.__scenePromptCalls.filter(call=>/\/scene_prompt\/(?:runs\/|gpu\/|llm\/(?:generate|begin)|civitai\/download)/u.test(call.url)).length),resourceRequestsBefore.executions,'resource lookup and Detail navigation never start generation, model preparation or downloads');
     await page.evaluate(() => { window.app.graphToPrompt = window.__originalResourceGraphToPrompt; });
     await checkFavorites(browser, `http://127.0.0.1:${address.port}/`);
     await checkCandidateContentReload(browser, `http://127.0.0.1:${address.port}/`);
