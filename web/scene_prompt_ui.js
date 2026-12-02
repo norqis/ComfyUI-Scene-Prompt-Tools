@@ -12611,54 +12611,23 @@ function ensureSceneExpandControls(node) {
 
 function closeSceneExpandResources(node) {
     node.sceneExpandResourcesCleanup?.();
-    node.sceneExpandResourcesCleanup = null;
-}
-
-function sceneResourceLink(version) {
-    const modelId = Number(version?.modelId);
-    const versionId = Number(version?.versionId ?? version?.id);
-    if (!Number.isSafeInteger(modelId) || modelId <= 0 || !Number.isSafeInteger(versionId) || versionId <= 0) return null;
-    const link = document.createElement("a");
-    link.href = `https://civitai.red/models/${modelId}?modelVersionId=${versionId}`;
-    link.target = "_blank";
-    link.rel = "noopener noreferrer";
-    link.textContent = "Civitaiで見る";
-    return link;
 }
 
 async function openSceneExpandResources(node) {
     closeSceneExpandResources(node);
+    if (node.sceneExpandResourcesCleanup) return;
     injectStyle();
-    const overlay = document.createElement("div");
-    overlay.className = "pc-lora-overlay";
-    const dialog = document.createElement("div");
-    dialog.className = "pc-lora-dialog pc-resource-dialog";
-    dialog.setAttribute("role", "dialog");
-    dialog.setAttribute("aria-modal", "true");
-    dialog.setAttribute("aria-label", "生成情報");
-    const head = document.createElement("div");
-    head.className = "pc-lora-head";
-    const title = document.createElement("strong");
-    title.textContent = "生成情報";
-    const close = document.createElement("button");
-    close.type = "button";
-    close.className = "pc-button";
-    close.textContent = "閉じる";
-    head.append(title, close);
+    const modal = openModal("生成情報", () => {
+        if (node.sceneExpandResourcesCleanup === cleanup) node.sceneExpandResourcesCleanup = null;
+    });
+    modal.dialog.classList.remove("pc-civitai-dialog"); modal.dialog.classList.add("pc-resource-dialog");
+    const cleanup = modal.dismiss;
+    node.sceneExpandResourcesCleanup = cleanup;
     const content = document.createElement("div");
     content.className = "pc-lora-content";
     content.textContent = "読み込み中…";
     content.setAttribute("role", "status");
-    dialog.append(head, content);
-    overlay.append(dialog);
-    document.body.append(overlay);
-    const onKey = (event) => { if (event.key === "Escape") closeSceneExpandResources(node); };
-    const cleanup = () => { document.removeEventListener("keydown", onKey); overlay.remove(); };
-    node.sceneExpandResourcesCleanup = cleanup;
-    close.onclick = () => closeSceneExpandResources(node);
-    overlay.onclick = (event) => { if (event.target === overlay) closeSceneExpandResources(node); };
-    document.addEventListener("keydown", onKey);
-    close.focus();
+    modal.dialog.append(content);
 
     const addText = (parent, value, className = "") => {
         const line = document.createElement("div");
@@ -12687,12 +12656,14 @@ async function openSceneExpandResources(node) {
             result.textContent = "照合しています…";
             try {
                 const version = await lookup();
-                if (node.sceneExpandResourcesCleanup !== cleanup) return;
+                if (node.sceneExpandResourcesCleanup !== cleanup || !modal.overlay.isConnected) return;
                 result.replaceChildren();
-                const link = sceneResourceLink(version);
-                if (link) {
+                if (modal.overlay.inert) return;
+                const modelID = Number(version?.modelId), versionID = Number(version?.versionId ?? version?.id);
+                if (Number.isSafeInteger(modelID) && modelID > 0 && Number.isSafeInteger(versionID) && versionID > 0) {
                     if (version.title) addText(result, version.title);
-                    result.append(link);
+                    openCivitaiDetail({ api, modelID, versionID, parent: modal, focus: button,
+                        isCurrent: () => node.sceneExpandResourcesCleanup === cleanup });
                 } else result.textContent = "Civitaiに該当する情報がありません。";
             } catch (error) {
                 if (node.sceneExpandResourcesCleanup === cleanup) result.textContent = error.message || "Civitaiを確認できませんでした。";

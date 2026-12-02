@@ -3142,8 +3142,15 @@ window.__sceneSeedRuntimeTest = {
     await nativeModelCard.getByText("Metadata fixture offline", { exact: false }).waitFor();
     await fetch(`${url}/scene_test/civitai_lookup`, { method: "POST", body: JSON.stringify({ mode: "found" }), headers: { "Content-Type": "application/json" } });
     await nativeModelCard.getByRole("button", { name: "Civitaiを確認" }).click();
-    await nativeModelCard.getByRole("link", { name: "Civitaiで見る" }).waitFor();
-    assert.equal(await nativeModelCard.getByRole("link", { name: "Civitaiで見る" }).getAttribute("href"), "https://civitai.red/models/12?modelVersionId=23");
+    await nativeCivitaiDetail.getByText("Native metadata", { exact: true }).waitFor();
+    assert.equal(await nativeResources.evaluate(dialog=>dialog.parentElement.inert),true,'resource parent is inert while shared Detail is open');
+    assert.equal(await nativeCivitaiDetail.getByRole('button',{name:'選択する',exact:true}).count(),0,'native resource Detail is view-only');
+    await nativeCivitaiDetail.getByRole('button',{name:'戻る',exact:true}).click();
+    assert.equal(await nativeModelCard.getByRole('button',{name:'Civitaiを確認',exact:true}).evaluate(button=>button===document.activeElement),true);
+    await nativeModelCard.getByRole('button',{name:'Civitaiを確認',exact:true}).click();
+    await nativeCivitaiDetail.getByText("Native metadata", { exact: true }).waitFor();
+    await page.keyboard.press("Escape");
+    assert.equal(await nativeCivitaiDetail.count(),0);assert.equal(await nativeResources.count(),1,'Escape closes only Detail and returns to generation info');
     await page.keyboard.press("Escape");
     await fetch(`${url}/scene_test/civitai_lookup`, { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({mode:"fallback"}) });
     const fallbackResult = await (await fetch(`${url}/scene_prompt/civitai/by-hash?sha256=${"a".repeat(64)}`)).json();

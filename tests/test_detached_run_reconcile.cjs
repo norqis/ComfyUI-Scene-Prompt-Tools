@@ -452,7 +452,7 @@ function testRemovalCleanupRunsOnceAndPreservesPreviousHandler() {
     const node = {
         sceneRefreshTimer: 0,
         sceneLoraDetailsCleanup() { loraModalCleanupCalls += 1; },
-        sceneExpandResourcesCleanup() { resourceModalCleanupCalls += 1; },
+        sceneExpandResourcesCleanup() { resourceModalCleanupCalls += 1; this.sceneExpandResourcesCleanup = null; },
         onRemoved() { previousCalls += 1; },
     };
     const context = {

@@ -488,10 +488,10 @@ function renderCivitaiDetail({ container, item, host, scope, api, onAuthor, onSe
     updateSelection(); actions.append(select, remove, source); container.append(actions, selectionStatus);
     return updateSelection;
 }
-export function openCivitaiDetail({ api, modelID, versionID, host = "civitai.red", onAuthor, onSelect, onDeleted, localItem, isCurrent = () => true }) {
+export function openCivitaiDetail({ api, modelID, versionID, host = "civitai.red", onAuthor, onSelect, onDeleted, localItem, parent, focus, isCurrent = () => true }) {
     const request = new AbortController(), scope = galleryScope(api);
     const current = () => !request.signal.aborted && isCurrent();
-    const modal = openModal("Civitai Detail", () => { request.abort(); scope.close(); });
+    const modal = openModal("Civitai Detail", () => { request.abort(); scope.close(); }, focus, parent);
     modal.dialog.classList.add("pc-civitai-detail-dialog");
     const back = element("button", "戻る", "pc-button"); back.type = "button"; back.onclick = modal.dismiss; modal.head.prepend(back); back.focus();
     const container = element("div", undefined, "pc-civitai-detail"); modal.dialog.append(container);
