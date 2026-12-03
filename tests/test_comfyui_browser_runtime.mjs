@@ -3541,7 +3541,9 @@ window.__sceneSeedRuntimeTest = {
         field(output,'preset_id').value='browser-native-id-middle';field(output,'preset_name').value='ID-less transit';
         const response=await fetch('/scene_presets/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({preset_id:'browser-native-id-middle',output_node_id:String(output.id),api_graph:await app.graphToPrompt(),workflow:app.graph.serialize()})});
         if(!response.ok)throw new Error(await response.text());
-        const saved=await(await fetch('/scene_presets/load?preset_id=browser-native-id-middle')).json();
+        const savedResponse=await fetch('/scene_presets/load?preset_id=browser-native-id-middle&include_api_graph=1');
+        if(!savedResponse.ok)throw new Error(await savedResponse.text());
+        const saved=await savedResponse.json();
         if(saved.api_graph.output[String(input.id)].inputs.switch_ids_json!=='[]')throw new Error('middle gained IDs');
         app.graph.clear();
         const maker=add('ScenePromptMakeSwitch'),ref=add('ScenePresetReference'),expand=add('ScenePrompterExpand');
@@ -3562,6 +3564,11 @@ window.__sceneSeedRuntimeTest = {
     const makeIDModal=page.locator('[data-scene-preset-switch-modal="make"]');
     assert.equal(await makeIDModal.locator('[data-scene-switch-id="2"]').getAttribute('autocapitalize'),'none');
     assert.equal(await makeIDModal.locator('[data-scene-switch-id="2"]').getAttribute('spellcheck'),'false');
+    const idModalViewport=page.viewportSize();
+    await page.setViewportSize({width:420,height:idModalViewport.height});
+    assert.equal(await makeIDModal.evaluate(modal=>modal.scrollWidth<=modal.clientWidth),true,'ID editor stays within the 420px modal width');
+    await page.screenshot({path:resolve(screenshotDirectory,'native-switch-ids-420.png')});
+    await page.setViewportSize(idModalViewport);
     await makeIDModal.locator('[data-scene-switch-id="2"]').fill('different');await assertIDNativePlan(2);
     await makeIDModal.getByRole('button',{name:'閉じる',exact:true}).click();
     await page.evaluate(()=>window.__sceneSeedRuntimeTest.tracker().undo());await assertIDNativePlan(3);
