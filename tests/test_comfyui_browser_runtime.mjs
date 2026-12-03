@@ -3506,6 +3506,16 @@ window.__sceneSeedRuntimeTest = {
     await page.evaluate(async before => { for (const [id, value] of Object.entries(before)) await window.app.extensionManager.setting.set(id, value); }, settingsBeforeSwitchReload.before);
     assert.deepEqual(await (await fetch(`${url}/scene_test/model_executions`)).json(), []);
 
+    const nativeBodyRequest = async (path, payload) => {
+        // Node fetch reaches the real isolated server, bypassing the browser's
+        // legacy fake /prompt route used by unrelated seed UI tests.
+        const response = await fetch(`${url}${path}`, payload === undefined ? undefined : {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+        });
+        const result = await response.json();
+        assert.ok(response.ok, `${path}: ${JSON.stringify(result)}`);
+        return result;
+    };
     const waitExpandDisplay = async (id, total) => {
         try {
             await page.waitForFunction(({ id, total }) => {
@@ -3744,16 +3754,6 @@ window.__sceneSeedRuntimeTest = {
     assert.equal(bodyPrompt.output[String(liveCounts.source)].inputs.negative_base, editedBody.negative);
     assert.equal(bodyPrompt.output[String(liveCounts.source)].inputs.filename_enabled, true);
     assert.equal(bodyPrompt.output[String(liveCounts.source)].inputs.category_order, 'Camera, Background');
-    const nativeBodyRequest = async (path, payload) => {
-        // Node fetch reaches the real isolated server, bypassing the browser's
-        // legacy fake /prompt route used by unrelated seed UI tests.
-        const response = await fetch(`${url}${path}`, payload === undefined ? undefined : {
-            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
-        });
-        const result = await response.json();
-        assert.ok(response.ok, `${path}: ${JSON.stringify(result)}`);
-        return result;
-    };
     const bodyPrepared = await nativeBodyRequest('/scene_prompt/runs/prepare', {
         api_graph: bodyPrompt, workflow: bodyPrompt.workflow, expand_node_id: String(liveCounts.expand),
     });
