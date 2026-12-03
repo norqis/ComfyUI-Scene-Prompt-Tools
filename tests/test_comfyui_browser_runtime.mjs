@@ -3560,13 +3560,19 @@ window.__sceneSeedRuntimeTest = {
         try{assert.equal(prepared.total_batches,total);}finally{await nativeBodyRequest('/scene_prompt/runs/release',{run_handle:prepared.run_handle});}
     };
     await assertIDNativePlan(3);
+    const idModalViewport=page.viewportSize();
+    await page.setViewportSize({width:420,height:idModalViewport.height});
     await page.evaluate(id=>window.app.graph.getNodeById(id).widgets.find(w=>w.sceneRole==='make_switch_settings').callback(),idNative.maker);
     const makeIDModal=page.locator('[data-scene-preset-switch-modal="make"]');
     assert.equal(await makeIDModal.locator('[data-scene-switch-id="2"]').getAttribute('autocapitalize'),'none');
     assert.equal(await makeIDModal.locator('[data-scene-switch-id="2"]').getAttribute('spellcheck'),'false');
-    const idModalViewport=page.viewportSize();
-    await page.setViewportSize({width:420,height:idModalViewport.height});
+    await makeIDModal.evaluate(async()=>{await new Promise(requestAnimationFrame);await new Promise(requestAnimationFrame);});
     assert.equal(await makeIDModal.evaluate(modal=>modal.scrollWidth<=modal.clientWidth),true,'ID editor stays within the 420px modal width');
+    const idModalBounds=await makeIDModal.boundingBox();
+    assert(idModalBounds.x>=0&&idModalBounds.x+idModalBounds.width<=420,'the entire ID editor stays within the viewport');
+    for(const control of [makeIDModal.getByRole('button',{name:'閉じる',exact:true}),makeIDModal.locator('[data-scene-switch-enabled="2"]')]) {
+        assert.equal(await control.evaluate(element=>{const box=element.getBoundingClientRect();return box.left>=0&&box.right<=innerWidth&&box.top>=0&&box.bottom<=innerHeight;}),true,'the close button and visible toggle remain fully inside the viewport');
+    }
     await page.screenshot({path:resolve(screenshotDirectory,'native-switch-ids-420.png')});
     await page.setViewportSize(idModalViewport);
     await makeIDModal.locator('[data-scene-switch-id="2"]').fill('different');await assertIDNativePlan(2);

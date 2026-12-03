@@ -178,6 +178,7 @@ export function injectStyle() {
             border-color: #4d9b63;
             color: #effff3;
         }
+        .pc-popup[data-scene-preset-switch-modal] { min-width: min(420px, calc(100vw - 24px)); }
         .pc-switch-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 12px; padding: 6px 2px; }
         .pc-switch-identity { display: grid; gap: 6px; min-width: 0; }
         .pc-switch-identity label { display: grid; gap: 3px; min-width: 0; }
