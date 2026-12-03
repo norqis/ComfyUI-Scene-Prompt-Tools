@@ -847,7 +847,7 @@ async function checkPresetSwitchModals(browser, url) {
             }
             serialize() { return { id: this.id, type: this.type, widgets_values: this.widgets_values, outputs: structuredClone(this.outputs), properties: structuredClone(this.properties) }; }
         }
-        class Input extends PresetNode { constructor(id = 810) { super("ScenePresetInput", id, { switch_names_json: "[]" }); } }
+        class Input extends PresetNode { constructor(id = 810) { super("ScenePresetInput", id, { switch_names_json: "[]", switch_ids_json: "[]" }); } }
         class Reference extends PresetNode { constructor(id = 811) { super("ScenePresetReference", id, { preset_id: "browser-preset", run_handle: "", llm_presets_json: "", switch_settings_json: "[]" }); } }
         await window.__scenePromptExtension.beforeRegisterNodeDef(Input, { name: "ScenePresetInput" });
         await window.__scenePromptExtension.beforeRegisterNodeDef(Reference, { name: "ScenePresetReference" });
@@ -857,7 +857,8 @@ async function checkPresetSwitchModals(browser, url) {
     });
     await page.evaluate(() => window.__switchInput.widgets.find(widget => widget.sceneRole === "preset_switch_names").callback());
     const names = page.locator('[data-scene-preset-switch-modal="names"]');
-    assert.equal(await names.locator("input").count(), 10);
+    assert.equal(await names.locator("input").count(), 20);
+    assert.equal(await names.locator("input[data-scene-switch-id]").count(),10);
     assert.equal(await names.getByRole("button", { name: "保存", exact: true }).count(), 0);
     await names.locator('[data-scene-switch-index="1"]').fill("スイッチ1");
     await names.locator('[data-scene-switch-index="1"]').fill(" ");
@@ -882,7 +883,7 @@ async function checkPresetSwitchModals(browser, url) {
     ]);
     await page.evaluate(() => {
         const graph = window.app.graph, reference = window.__switchReference, input = window.__switchInput;
-        reference.scenePresetGraph = { api_graph: { output: { 1: { class_type: "ScenePresetInput", inputs: { switch_names_json: '["子", "", "子"]' } } } } };
+        reference.scenePresetGraph = { api_graph: { output: { 1: { class_type: "ScenePresetInput", inputs: { switch_names_json: '["子", "", "子"]', switch_ids_json:'["","","衣装"]' } } } } };
         graph.links = { 1: { id: 1, origin_id: input.id, origin_slot: 11, target_id: reference.id, target_slot: 1, type: "SCENE_SWITCHES" } };
         reference.inputs[1].link = 1; input.outputs[11].links = [1];
         reference.widgets.find(widget => widget.sceneRole === "preset_switch_settings").callback();
@@ -890,15 +891,16 @@ async function checkPresetSwitchModals(browser, url) {
     const settings = page.locator('[data-scene-preset-switch-modal="settings"]');
     assert.equal(await settings.locator("select").count(), 10);
     assert.equal(await settings.locator('[data-scene-switch-index="3"]').locator("..").textContent().then(text => text.startsWith("設定先 3: 子")), true);
-    assert.equal(await settings.locator('[data-scene-switch-index="3"] option[value="1"]').textContent(), "入力 1: 光");
+    assert.match(await settings.locator('[data-scene-switch-index="3"]').locator("..").textContent(),/ID: 衣装/u);
+    assert.deepEqual(await settings.locator('[data-scene-switch-index="3"] option').allTextContents(),["IDで引き継ぐ","ON","OFF"]);
     assert.equal(await settings.getByRole("button", { name: "保存", exact: true }).count(), 0);
-    await settings.locator('[data-scene-switch-index="3"]').selectOption("3");
+    await settings.locator('[data-scene-switch-index="3"]').selectOption("null");
     await settings.getByRole("button", { name: "閉じる", exact: true }).click();
-    assert.equal(await page.evaluate(() => window.__switchHistory.graphBefore), 2, "identity mapping is a no-op");
+    assert.equal(await page.evaluate(() => window.__switchHistory.graphBefore), 2, "automatic ID inheritance is a no-op");
     await page.evaluate(() => window.__switchReference.widgets.find(widget => widget.sceneRole === "preset_switch_settings").callback());
-    await settings.locator('[data-scene-switch-index="3"]').selectOption("1");
+    await settings.locator('[data-scene-switch-index="3"]').selectOption("false");
     await settings.locator('[data-scene-switch-index="1"]').selectOption("true");
-    assert.deepEqual(await page.evaluate(() => JSON.parse(window.__switchReference.widgets.find(widget => widget.name === "switch_settings_json").value)), [true, 2, 1, 4, 5, 6, 7, 8, 9, 10]);
+    assert.deepEqual(await page.evaluate(() => JSON.parse(window.__switchReference.widgets.find(widget => widget.name === "switch_settings_json").value)), [true, null, false, null, null, null, null, null, null, null]);
     assert.deepEqual(await page.evaluate(() => window.__switchHistory), { graphBefore: 4, graphAfter: 4, canvasBefore: 4, canvasAfter: 4 });
     await settings.getByRole("button", { name: "閉じる", exact: true }).click();
     const migrations = await page.evaluate(() => {
@@ -929,9 +931,26 @@ async function checkPresetSwitchModals(browser, url) {
         const payload = { output: { [input.id]: { class_type: "ScenePresetInput", inputs: {} } } };
         return window.__scenePromptPopupTestHooks.applyScenePresetSwitchBindings(payload, graph).output[input.id].inputs.switch_values;
     });
-    assert.deepEqual(binding, { values: Array.from({ length: 10 }, (_, i) => i === 2) });
+    assert.deepEqual(binding, { values: Array.from({ length: 10 }, (_, i) => i === 2), by_id:{} });
     assert.equal(await page.evaluate(() => window.__scenePromptExtension.settings.every(setting => setting.category[0] === "Scene Prompt Tools")), true);
     await names.getByRole("button", { name: "閉じる", exact: true }).click();
+    await page.evaluate(()=>window.__scenePromptPopupTestHooks.openScenePresetSwitchNames(window.__switchReplacement));
+    const idInput=names.locator('[data-scene-switch-id="1"]');
+    assert.equal(await idInput.evaluate(input=>input.labels[0].htmlFor===input.id&&input.name==='switch_ids_json_1'),true);
+    assert.equal(await idInput.getAttribute('spellcheck'),'false');assert.equal(await idInput.getAttribute('autocapitalize'),'none');
+    assert.equal(await names.locator('input').first().getAttribute('data-scene-switch-id'),'1','ID is above the name in DOM and keyboard order');
+    const beforeID=await page.evaluate(()=>window.__switchHistory.graphBefore);
+    await idInput.evaluate(input=>{input.value='衣装';input.dispatchEvent(new InputEvent('input',{bubbles:true,isComposing:true}));});
+    assert.equal(await page.evaluate(()=>window.__switchReplacement.widgets.find(w=>w.name==='switch_ids_json').value),'[]');
+    await idInput.evaluate(input=>input.dispatchEvent(new CompositionEvent('compositionend',{bubbles:true})));
+    assert.equal(await page.evaluate(()=>JSON.parse(window.__switchReplacement.widgets.find(w=>w.name==='switch_ids_json').value)[0]),'衣装');
+    assert.equal(await page.evaluate(()=>window.__switchHistory.graphBefore),beforeID+1);
+    await names.locator('[data-scene-switch-id="2"]').fill('衣装');
+    assert.equal(await names.locator('[data-scene-switch-id="2"]').evaluate(input=>input.validationMessage),'','duplicate IDs do not interrupt typing');
+    await names.locator('[data-scene-switch-index="2"]').focus();
+    assert.match(await names.locator('[data-scene-switch-id="2"]').evaluate(input=>input.validationMessage),/重複/u);
+    await names.locator('[data-scene-switch-id="2"]').fill('別のID');
+    await names.getByRole('button',{name:'閉じる',exact:true}).click();
     await page.evaluate(async () => {
         const hooks = window.__scenePromptPopupTestHooks;
         await hooks.loadScenePresetList();

@@ -1,4 +1,4 @@
-// Preset switches carry values only. Names never participate in branch selection.
+// Local sockets carry Boolean values; explicit IDs carry inherited values across Presets.
 const switchCount = 10;
 const className = (node) => node?.comfyClass || node?.class_type || node?.type || "";
 const field = (node, name) => (node?.widgets || []).find((widget) => widget.name === name)?.value;
@@ -15,6 +15,40 @@ export function sceneSwitchValues(raw) {
     return raw;
 }
 
+export function sceneSwitchBundle(raw) {
+    if (raw != null && !Array.isArray(raw) && (typeof raw !== "object" || !Object.hasOwn(raw, "values")))
+        throw new Error("スイッチの入力値は10個のBooleanで指定してください。");
+    const values = sceneSwitchValues(raw && !Array.isArray(raw) ? raw.values : raw).slice();
+    const source = raw && !Array.isArray(raw) ? raw.by_id ?? {} : {};
+    if (!source || typeof source !== "object" || Array.isArray(source)
+        || Object.entries(source).some(([id, value]) => typeof value !== "boolean"))
+        throw new Error("スイッチIDの値はBooleanで指定してください。");
+    const by_id = Object.create(null);
+    for (const [id, value] of Object.entries(source)) if (id.trim()) by_id[id.trim()] = value;
+    return { values, by_id };
+}
+
+export function sceneSwitchIds(raw, validate = true) {
+    const ids = parseArray(raw);
+    if (ids.length > switchCount || ids.some(id => typeof id !== "string")) throw new Error("スイッチIDは10個までの文字列で指定してください。");
+    const result = Array.from({ length: switchCount }, (_, index) => ids[index]?.trim() || "");
+    const named = result.filter(Boolean);
+    if (validate && new Set(named).size !== named.length) throw new Error("スイッチIDが重複しています。");
+    return result;
+}
+
+export function scenePresetSwitchIds(preset, validate = true) {
+    const nodes = preset?.api_graph?.output || preset?.output || {};
+    const input = preset?.scenePresetSwitchInput || Object.values(nodes).find(node => node?.class_type === "ScenePresetInput");
+    return sceneSwitchIds(input?.inputs?.switch_ids_json, validate);
+}
+
+export function sceneMakeSwitchBundle(values, ids) {
+    const bundle = sceneSwitchBundle(sceneMakeSwitchValues(values));
+    sceneSwitchIds(ids).forEach((id, index) => { if (id) bundle.by_id[id] = bundle.values[index]; });
+    return bundle;
+}
+
 export function sceneSwitchNames(raw) {
     const names = parseArray(raw);
     if (names.length > switchCount || names.some((name) => typeof name !== "string"))
@@ -29,16 +63,21 @@ export function sceneMakeSwitchValues(raw) {
 
 export function sceneSwitchSettings(raw) {
     const settings = parseArray(raw);
-    if (!settings.length) return Array.from({ length: switchCount }, (_, index) => index + 1);
-    if (settings.length !== switchCount || settings.some((value) => typeof value !== "boolean"
+    if (!settings.length) return Array(switchCount).fill(null);
+    if (settings.length !== switchCount || settings.some((value) => value !== null && typeof value !== "boolean"
         && !(Number.isInteger(value) && value >= 1 && value <= switchCount)))
-        throw new Error("スイッチ設定はON/OFFまたは入力スイッチ1〜10で指定してください。");
-    return settings;
+        throw new Error("スイッチ設定はID引継ぎまたはON/OFFで指定してください。");
+    return settings.map(value => typeof value === "boolean" ? value : null);
 }
 
-export function resolveSceneSwitchSettings(incoming, raw) {
-    const values = sceneSwitchValues(incoming);
-    return sceneSwitchSettings(raw).map((setting) => typeof setting === "boolean" ? setting : values[setting - 1]);
+export function resolveSceneSwitchSettings(incoming, raw, targetIds) {
+    const bundle = sceneSwitchBundle(incoming), ids = sceneSwitchIds(targetIds);
+    bundle.values = sceneSwitchSettings(raw).map((setting, index) => {
+        const id = ids[index];
+        if (typeof setting === "boolean") { if (id) bundle.by_id[id] = setting; return setting; }
+        return !!id && Object.hasOwn(bundle.by_id, id) ? bundle.by_id[id] : false;
+    });
+    return bundle;
 }
 
 export function isSceneSwitch(node) {
@@ -72,12 +111,13 @@ export function sceneLiveSwitchValue(node, inputName, kind) {
     if (!resolved) return null;
     const { source, slot } = resolved, type = className(source);
     if (type === "ScenePromptMakeSwitch" && kind === "bundle" && slot === 0)
-        return sceneMakeSwitchValues(field(source, "switch_values_json"));
+        return sceneMakeSwitchBundle(field(source, "switch_values_json"), field(source, "switch_ids_json"));
     if (["ScenePresetInput", "Scene Preset Input"].includes(type)) {
+        sceneSwitchIds(field(source, "switch_ids_json"));
         const binding = field(source, "switch_values");
-        const values = sceneSwitchValues(binding?.values ?? binding ?? source.properties?.scene_switch_values);
+        const values = sceneSwitchBundle(binding ?? source.properties?.scene_switch_values);
         if (kind === "bundle" && slot === 11) return values;
-        if (kind === "boolean" && slot >= 1 && slot <= switchCount) return values[slot - 1];
+        if (kind === "boolean" && slot >= 1 && slot <= switchCount) return values.values[slot - 1];
         return null;
     }
     const supported = kind === "boolean" ? ["PrimitiveBoolean", "PrimitiveNode"]
@@ -97,14 +137,14 @@ export function sceneLiveSwitchSelection(node) {
     return value ? "on_true" : "on_false";
 }
 
-export function sceneLiveReferenceSwitchValues(node) {
+export function sceneLiveReferenceSwitchValues(node, preset = node?.scenePresetGraph) {
     const incoming = sceneLiveSwitchValue(node, "switches", "bundle");
     if (incoming === null) throw new Error("接続されたスイッチ入力を確定できません。Preset InputまたはMake Switchのスイッチ一式を接続してください。");
-    return resolveSceneSwitchSettings(incoming, field(node, "switch_settings_json"));
+    return resolveSceneSwitchSettings(incoming, field(node, "switch_settings_json"), scenePresetSwitchIds(preset));
 }
 
 export function createScenePresetSwitchContext(nodes, incoming) {
-    const values = sceneSwitchValues(incoming), memo = new Map(), visiting = new Set();
+    const values = sceneSwitchBundle(incoming), memo = new Map(), visiting = new Set();
     const linked = (raw) => Array.isArray(raw) && raw.length === 2 && typeof raw[1] === "number";
     function value(raw, kind) {
         if (!linked(raw)) return raw;
@@ -115,12 +155,13 @@ export function createScenePresetSwitchContext(nodes, incoming) {
         const node = nodes[String(id)];
         let result;
         if (node?.class_type === "ScenePromptMakeSwitch" && kind === "bundle" && slot === 0) {
-            result = sceneMakeSwitchValues(node.inputs?.switch_values_json);
+            result = sceneMakeSwitchBundle(node.inputs?.switch_values_json, node.inputs?.switch_ids_json);
         } else if (node?.class_type === "ScenePresetInput") {
+            sceneSwitchIds(node.inputs?.switch_ids_json);
             const binding = node.inputs?.switch_values;
-            const bound = incoming === undefined && binding != null ? sceneSwitchValues(binding.values ?? binding) : values;
+            const bound = incoming === undefined && binding != null ? sceneSwitchBundle(binding) : values;
             if (kind === "bundle" && slot === 11) result = bound;
-            else if (kind === "boolean" && slot >= 1 && slot <= switchCount) result = bound[slot - 1];
+            else if (kind === "boolean" && slot >= 1 && slot <= switchCount) result = bound.values[slot - 1];
         } else if (slot === 0 && (kind === "boolean" ? ["PrimitiveBoolean", "PrimitiveNode"]
             : kind === "string" ? ["PrimitiveString", "PrimitiveStringMultiline", "PrimitiveNode"]
                 : ["PrimitiveInt", "PrimitiveFloat", "PrimitiveNode"]).includes(node?.class_type)) {
@@ -140,9 +181,11 @@ export function createScenePresetSwitchContext(nodes, incoming) {
     return {
         selection: (node) => scalar(node, "switch", "boolean", false) ? "on_true" : "on_false",
         scalar,
-        childValues(node) {
+        childValues(node, preset) {
             const raw = node.inputs?.switches;
-            return resolveSceneSwitchSettings(raw == null ? undefined : value(raw, "bundle"), node.inputs?.switch_settings_json);
+            const bundle = raw == null ? undefined : value(raw, "bundle");
+            return node.class_type === "ScenePresetReference"
+                ? resolveSceneSwitchSettings(bundle, node.inputs?.switch_settings_json, scenePresetSwitchIds(preset)) : sceneSwitchBundle(bundle);
         },
     };
 }

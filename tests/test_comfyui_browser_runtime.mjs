@@ -3257,7 +3257,7 @@ window.__sceneSeedRuntimeTest = {
     const inputSwitchSnapshot = id => page.evaluate(async id => {
         const node = window.app.graph.getNodeById(id), prompt = await window.app.graphToPrompt();
         return { ports: node.outputs.map(output => ({ name: output.name, type: output.type, label: output.label })),
-            inputNames: node.inputs.map(input => input.name), raw: node.widgets.find(widget => widget.name === 'switch_names_json').value,
+            inputNames: node.inputs.map(input => input.name), raw: node.widgets.find(widget => widget.name === 'switch_names_json').value, ids: node.widgets.find(widget=>widget.name==='switch_ids_json').value,
             serialized: node.serialize(), api: prompt.output[String(id)]?.inputs,
             history: window.__sceneSeedRuntimeTest.tracker().undoQueue.length };
     }, id);
@@ -3299,6 +3299,16 @@ window.__sceneSeedRuntimeTest = {
         app.canvas.ds.scale = 1; app.canvas.ds.offset = [0, 0]; app.canvas.draw(true, true);
     }, switchEditor.input);
     await page.screenshot({ path: resolve(screenshotDirectory, 'native-preset-switch-input-ports.png') });
+    await openSwitchModal(switchEditor.input, 'names');
+    assert.equal(await namesModal.locator('input[data-scene-switch-id]').count(),10);
+    await namesModal.locator('[data-scene-switch-id="3"]').fill('choice');
+    await namesModal.getByRole('button',{name:'閉じる',exact:true}).click();
+    const inputWithID=await inputSwitchSnapshot(switchEditor.input);
+    assert.equal(JSON.parse(inputWithID.ids)[2],'choice');
+    await page.evaluate(()=>window.__sceneSeedRuntimeTest.tracker().undo());
+    assert.equal((await inputSwitchSnapshot(switchEditor.input)).ids,'[]');
+    await page.evaluate(()=>window.__sceneSeedRuntimeTest.tracker().redo());
+    assert.equal((await inputSwitchSnapshot(switchEditor.input)).ids,inputWithID.ids);
     const switchSaved = await page.evaluate(async ids => {
         const app = window.app, input = app.graph.getNodeById(ids.input), clone = input.clone();
         const prompt = await app.graphToPrompt();
@@ -3309,11 +3319,12 @@ window.__sceneSeedRuntimeTest = {
         const restoredResponse = await fetch('/scene_presets/load?preset_id=browser-native-switch');
         const restored = await restoredResponse.json(); if (!restoredResponse.ok) throw new Error(JSON.stringify(restored));
         return { clonePorts: clone.outputs.map(output => ({ name: output.name, label: output.label })),
-            cloneNames: clone.widgets.find(widget => widget.name === 'switch_names_json').value,
+            cloneNames: clone.widgets.find(widget => widget.name === 'switch_names_json').value, cloneIDs: clone.widgets.find(widget=>widget.name==='switch_ids_json').value,
             switchInputs: prompt.output[String(ids.select)].inputs, restored };
     }, switchEditor);
     assert.deepEqual(switchSaved.switchInputs.switch, [String(switchEditor.input), 3]);
     assert.equal(switchSaved.cloneNames, switchNamed.raw);
+    assert.equal(switchSaved.cloneIDs,inputWithID.ids);
     assert.deepEqual(switchSaved.clonePorts, switchNamed.ports.map(({ name, label }) => ({ name, label })));
     await page.evaluate(async workflow => window.app.loadGraphData(workflow, true, true), switchSaved.restored.workflow);
     assert.equal((await inputSwitchSnapshot(switchEditor.input)).raw, switchNamed.raw, 'actual saved Preset workflow restores names');
@@ -3361,23 +3372,24 @@ window.__sceneSeedRuntimeTest = {
     assert.equal(switchIdentity.total, 8, JSON.stringify(switchIdentity)); assert.equal(switchIdentity.prepared, 8); assert.equal(switchIdentity.displayed, 8);
     assert.deepEqual(switchIdentity.preview, Array(8).fill('Scene Prompt'), 'compact Preset preview retains its existing generic labels');
     assert.equal(switchIdentity.firstTotal, 2); assert.equal(switchIdentity.secondTotal, 2);
-    assert.deepEqual(switchIdentity.api[String(switchLive.input)].inputs.switch_values, { values: [true, ...Array(9).fill(false)] });
+    assert.deepEqual(switchIdentity.api[String(switchLive.input)].inputs.switch_values, { values: [true, ...Array(9).fill(false)], by_id:{} });
     await openSwitchModal(switchLive.first, 'settings');
-    assert.match(await settingsModal.textContent(), /入力スイッチ1〜10はすべてOFF/);
+    assert.match(await settingsModal.textContent(), /IDで引き継ぐ設定はOFF/);
     await settingsModal.getByRole('button', { name: '閉じる', exact: true }).click();
     await openSwitchModal(switchLive.second, 'settings');
     assert.equal(await settingsModal.locator('select[data-scene-switch-index]').count(), 10);
     assert.equal(await settingsModal.getByRole('button', { name: '保存', exact: true }).count(), 0);
     assert.match(await settingsModal.locator('[data-scene-switch-index="3"]').locator('..').textContent(), /設定先 3: 同名/);
-    assert.match(await settingsModal.locator('[data-scene-switch-index="3"] option[value="1"]').textContent(), /入力 1: 親の入口/);
+    assert.match(await settingsModal.locator('[data-scene-switch-index="3"]').locator('..').textContent(), /ID: choice/);
+    assert.deepEqual(await settingsModal.locator('[data-scene-switch-index="3"] option').allTextContents(),["IDで引き継ぐ","ON","OFF"]);
     await settingsModal.screenshot({ path: resolve(screenshotDirectory, 'native-preset-switch-settings.png') });
-    await settingsModal.locator('[data-scene-switch-index="3"]').selectOption('1');
+    await settingsModal.locator('[data-scene-switch-index="3"]').selectOption('true');
     const switchMapped = await switchPlanSnapshot();
     assert.equal(switchMapped.history, switchIdentity.history + 1);
     for (const key of ['total', 'prepared', 'displayed']) assert.equal(switchMapped[key], 10, key);
     assert.equal(switchMapped.firstTotal, 2); assert.equal(switchMapped.secondTotal, 3);
     assert.deepEqual(switchMapped.preview, Array(10).fill('Scene Prompt'));
-    assert.equal(JSON.parse(switchMapped.settings)[2], 1);
+    assert.equal(JSON.parse(switchMapped.settings)[2], true);
     await settingsModal.getByRole('button', { name: '閉じる', exact: true }).click();
     await page.evaluate(() => window.__sceneSeedRuntimeTest.tracker().undo());
     const switchMappingUndo = await switchPlanSnapshot();
@@ -3389,8 +3401,8 @@ window.__sceneSeedRuntimeTest = {
     await namesModal.getByRole('button', { name: '閉じる', exact: true }).click();
     const switchRenamed = await switchPlanSnapshot(); assert.equal(switchRenamed.total, 10); assert.equal(switchRenamed.settings, switchMapped.settings);
     await openSwitchModal(switchLive.second, 'settings');
-    assert.equal(await settingsModal.locator('[data-scene-switch-index="3"]').inputValue(), '1');
-    assert.match(await settingsModal.locator('[data-scene-switch-index="3"] option[value="1"]').textContent(), /親の変更後/);
+    assert.equal(await settingsModal.locator('[data-scene-switch-index="3"]').inputValue(), 'true');
+    assert.match(await settingsModal.locator('[data-scene-switch-index="3"]').locator('..').textContent(), /ID: choice/);
     await settingsModal.getByRole('button', { name: '閉じる', exact: true }).click();
     assert.equal((await switchPlanSnapshot()).history, switchRenamed.history);
     await page.evaluate(() => window.__sceneSeedRuntimeTest.tracker().undo());
@@ -3425,6 +3437,7 @@ window.__sceneSeedRuntimeTest = {
     await page.evaluate(async workflow => window.app.loadGraphData(workflow, true, true), oldSwitchWorkflow);
     const switchLegacy = await switchPlanSnapshot(); assert.equal(switchLegacy.total, 8); assert.equal(switchLegacy.prepared, 8);
     assert.equal(switchLegacy.settings, '[]');
+    assert.equal((await inputSwitchSnapshot(switchLive.input)).ids,'[]','legacy workflow does not receive automatic IDs');
     assert.deepEqual(switchLegacy.api[String(switchLive.second)].inputs.scene_prompt, [String(switchLive.input), 0], 'legacy Input keeps its original Scene slot 0 link');
     const oldReference = await page.evaluate(id => window.app.graph.getNodeById(id).serialize().widgets_values_named, switchLive.second);
     assert.equal(oldReference.run_handle, 'legacy-run'); assert.equal(oldReference.llm_presets_json, '{"version":1,"presets":{}}');
@@ -3507,6 +3520,52 @@ window.__sceneSeedRuntimeTest = {
             throw new Error(`Expand ${id} did not display ${total} before test planner/API access: ${JSON.stringify(displayed)}`, { cause: error });
         }
     };
+    const idNative=await page.evaluate(async()=>{
+        const app=window.app;app.graph.clear();
+        const add=type=>{const node=window.LiteGraph.createNode(type);app.graph.add(node);return node;};
+        const field=(node,name)=>node.widgets.find(w=>w.name===name);
+        const input=add('ScenePresetInput'),child=add('ScenePresetReference'),output=add('ScenePresetOutput');
+        field(child,'preset_id').value='browser-native-switch';
+        input.connect(11,child,child.inputs.findIndex(i=>i.name==='switches'));input.connect(0,child,child.inputs.findIndex(i=>i.name==='scene_prompt'));
+        child.connect(0,output,output.inputs.findIndex(i=>i.name==='scene_prompt'));
+        field(output,'preset_id').value='browser-native-id-middle';field(output,'preset_name').value='ID-less transit';
+        const response=await fetch('/scene_presets/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({preset_id:'browser-native-id-middle',output_node_id:String(output.id),api_graph:await app.graphToPrompt(),workflow:app.graph.serialize()})});
+        if(!response.ok)throw new Error(await response.text());
+        const saved=await(await fetch('/scene_presets/load?preset_id=browser-native-id-middle')).json();
+        if(saved.api_graph.output[String(input.id)].inputs.switch_ids_json!=='[]')throw new Error('middle gained IDs');
+        app.graph.clear();
+        const maker=add('ScenePromptMakeSwitch'),ref=add('ScenePresetReference'),expand=add('ScenePrompterExpand');
+        field(maker,'switch_ids_json').value='["","choice"]';field(maker,'switch_values_json').value=JSON.stringify([false,true,...Array(8).fill(false)]);
+        field(ref,'preset_id').value='browser-native-id-middle';maker.connect(0,ref,ref.inputs.findIndex(i=>i.name==='switches'));ref.connect(0,expand,expand.inputs.findIndex(i=>i.name==='scene_prompt'));
+        await window.__sceneSeedRuntimeTest.refreshPresetReference(ref);window.__sceneSeedRuntimeTest.tracker().captureCanvasState();
+        return {maker:maker.id,ref:ref.id,expand:expand.id};
+    });
+    const assertIDNativePlan=async total=>{
+        await waitExpandDisplay(idNative.expand,total);
+        const api=await page.evaluate(()=>window.app.graphToPrompt());
+        assert.equal(await page.evaluate(id=>window.__sceneSeedRuntimeTest.countStats(window.app.graph.getNodeById(id)).total,idNative.ref),total);
+        const prepared=await nativeBodyRequest('/scene_prompt/runs/prepare',{api_graph:api,workflow:api.workflow,expand_node_id:String(idNative.expand)});
+        try{assert.equal(prepared.total_batches,total);}finally{await nativeBodyRequest('/scene_prompt/runs/release',{run_handle:prepared.run_handle});}
+    };
+    await assertIDNativePlan(3);
+    await page.evaluate(id=>window.app.graph.getNodeById(id).widgets.find(w=>w.sceneRole==='make_switch_settings').callback(),idNative.maker);
+    const makeIDModal=page.locator('[data-scene-preset-switch-modal="make"]');
+    assert.equal(await makeIDModal.locator('[data-scene-switch-id="2"]').getAttribute('autocapitalize'),'none');
+    assert.equal(await makeIDModal.locator('[data-scene-switch-id="2"]').getAttribute('spellcheck'),'false');
+    await makeIDModal.locator('[data-scene-switch-id="2"]').fill('different');await assertIDNativePlan(2);
+    await makeIDModal.getByRole('button',{name:'閉じる',exact:true}).click();
+    await page.evaluate(()=>window.__sceneSeedRuntimeTest.tracker().undo());await assertIDNativePlan(3);
+    await page.evaluate(()=>window.__sceneSeedRuntimeTest.tracker().redo());await assertIDNativePlan(2);
+    await page.evaluate(id=>window.app.graph.getNodeById(id).widgets.find(w=>w.sceneRole==='make_switch_settings').callback(),idNative.maker);
+    await makeIDModal.locator('[data-scene-switch-id="2"]').fill('choice');await assertIDNativePlan(3);
+    await makeIDModal.locator('[data-scene-switch-enabled="2"]').click();await assertIDNativePlan(2);
+    await makeIDModal.getByRole('button',{name:'閉じる',exact:true}).click();
+    const idNativeWorkflow=await page.evaluate(()=>window.app.graph.serialize());
+    await page.evaluate(async workflow=>window.app.loadGraphData(workflow,true,true),idNativeWorkflow);
+    await page.evaluate(id=>window.__sceneSeedRuntimeTest.refreshPresetReference(window.app.graph.getNodeById(id)),idNative.ref);
+    await assertIDNativePlan(2);
+    const idNativeAPI=await page.evaluate(()=>window.app.graphToPrompt());
+    assert.equal(JSON.parse(idNativeAPI.output[String(idNative.maker)].inputs.switch_ids_json)[1],'choice');
     const primitiveQueueSwitch = await page.evaluate(async () => {
         const app = window.app; app.graph.clear();
         const add = type => { const node = window.LiteGraph.createNode(type); app.graph.add(node); node.pos = [1400 + app.graph._nodes.length * 250, 160]; return node; };

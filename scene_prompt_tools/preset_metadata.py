@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 from collections.abc import Mapping
 from itertools import chain
-from .switches import safe_control, resolve_switches, make_switch_values
+from .switches import safe_control, resolve_switches, make_switch_values, switch_binding, preset_switch_ids
 
 
 PRESET_REFERENCE = "ScenePresetReference"
@@ -141,7 +141,7 @@ def _preset_internal_ids(preset, *, retain_input=False):
 
 def _uses_switches(nodes, workflow=None):
     input_ids = {str(node_id) for node_id, node in nodes.items() if node.get("class_type") == PRESET_INPUT}
-    if any(node.get("class_type") == PRESET_INPUT and node.get("inputs", {}).get("switch_names_json", "[]") != "[]"
+    if any(node.get("class_type") == PRESET_INPUT and (node.get("inputs", {}).get("switch_names_json", "[]") != "[]" or node.get("inputs", {}).get("switch_ids_json", "[]") != "[]")
            or any(_link(value) and str(value[0]) in input_ids and value[1] != 0
                   for value in node.get("inputs", {}).values()) for node in nodes.values()):
         return True
@@ -241,10 +241,10 @@ def _inline_reference(prompt, workflow, reference_id, preset, source_ids, state)
     reference_source = source_ids.get(reference_id, reference_id)
     frozen = state["switch_values"]
     if reference_source in frozen:
-        vector = tuple(frozen[reference_source])
+        vector = switch_binding(frozen[reference_source])
     else:
         incoming = safe_control(prompt, inputs["switches"]) if "switches" in inputs else None
-        vector = resolve_switches(incoming, inputs.get("switch_settings_json", "[]"))
+        vector = resolve_switches(incoming, inputs.get("switch_settings_json", "[]"), preset_switch_ids(nodes))
     entry_targets = []
 
     for original_id, original in nodes.items():
@@ -276,7 +276,7 @@ def _inline_reference(prompt, workflow, reference_id, preset, source_ids, state)
             else:
                 remapped[name] = [mapping[str(value[0])], value[1]]
         if copied.get("class_type") == PRESET_INPUT:
-            remapped["switch_values"] = {"values": list(vector)}
+            remapped["switch_values"] = copy.deepcopy(vector)
         if copied.get("class_type") == "ScenePromptRandomRoute":
             remapped.pop("source_node_id", None)
             remapped["seed_source_id"] = f"{reference_source}/{remapped.get('seed_source_id') or original_id}"
@@ -299,7 +299,7 @@ def _inline_reference(prompt, workflow, reference_id, preset, source_ids, state)
     if input_id in mapping:
         for copied_node in copied_workflow_nodes:
             if str(copied_node["id"]) == mapping[input_id]:
-                copied_node.setdefault("properties", {})["scene_switch_values"] = list(vector)
+                copied_node.setdefault("properties", {})["scene_switch_values"] = copy.deepcopy(vector)
     workflow["nodes"].extend(copied_workflow_nodes)
     state["inserted"].update(mapping.values())
     templates = _workflow_template_index(_workflow_nodes(preset))
@@ -607,14 +607,14 @@ def _expand_workflow_only_reference(workflow, reference_id, preset, frozen_vecto
             source = by_id.get(source_id, {})
             if source.get("type") == "ScenePromptMakeSwitch" and source_slot == 0:
                 saved = source.get("widgets_values", [])
-                incoming_bundle = make_switch_values(source.get("widgets_values_named", {}).get("switch_values_json", saved[1] if len(saved) > 1 else "[]"))
+                incoming_bundle = make_switch_values(source.get("widgets_values_named", {}).get("switch_values_json", saved[1] if len(saved) > 1 else "[]"), source.get("widgets_values_named", {}).get("switch_ids_json", saved[2] if len(saved) > 2 else "[]"))
             elif source.get("type") == PRESET_INPUT and source_slot == 11:
                 incoming_bundle = source.get("properties", {}).get("scene_switch_values")
             else:
                 raise ValueError("Presetのswitches入力を安全に取得できません。")
     widgets = reference.get("widgets_values", [])
     settings = widgets[3] if len(widgets) > 3 else "[]"
-    vector = tuple(frozen_vector) if frozen_vector is not None else resolve_switches(incoming_bundle, settings)
+    vector = switch_binding(frozen_vector) if frozen_vector is not None else resolve_switches(incoming_bundle, settings, preset_switch_ids(preset_nodes))
     allocate = _new_node_ids({}, workflow)
     incoming = [parts for link in links if (parts := _workflow_link_parts(link)) is not None
                 and parts[3] == reference_id and parts[4] == scene_slot]
@@ -658,7 +658,7 @@ def _expand_workflow_only_reference(workflow, reference_id, preset, frozen_vecto
     if input_id in mapping:
         for copied in copied_nodes:
             if str(copied["id"]) == mapping[input_id]:
-                copied.setdefault("properties", {})["scene_switch_values"] = list(vector)
+                copied.setdefault("properties", {})["scene_switch_values"] = copy.deepcopy(vector)
     workflow["nodes"].extend(copied_nodes)
     by_id = {str(node.get("id")): node for node in workflow["nodes"] if isinstance(node, dict) and node.get("id") is not None}
 

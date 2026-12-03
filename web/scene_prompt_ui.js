@@ -5,7 +5,7 @@ import { createLLMController, LLM_TYPE, value as sceneLLMValue } from "./scene_p
 import { createGPUController, GPU_HANDOFF_SETTINGS } from "./scene_prompt_gpu.js";
 import { openCivitaiSearch, openCivitaiDetail, openCivitaiDelete, openModal, openLLMSettings, showAPIError, lookupCivitaiByHash, renderCivitaiDescription, waitForModalPaint } from "./scene_prompt_civitai.js";
 import { collectPresetLLMTargets, preparePresetReference, presetOccurrenceChild, presetReferenceRevision, presetReferenceHasLLM, presetEditorDefinition, hydratePresetReference, createPresetOperation } from "./scene_llm_presets.js";
-import { isSceneSwitch, sceneSwitchNames, sceneSwitchSettings, sceneMakeSwitchValues, sceneLiveSwitchSource, sceneLiveSwitchValue, sceneLiveSwitchSelection, sceneLiveReferenceSwitchValues, createScenePresetSwitchContext, resolveSceneSwitchSettings } from "./scene_prompt_switches.js";
+import { isSceneSwitch, sceneSwitchNames, sceneSwitchIds, scenePresetSwitchIds, sceneSwitchBundle, sceneSwitchSettings, sceneMakeSwitchValues, sceneLiveSwitchValue, sceneLiveSwitchSelection, sceneLiveReferenceSwitchValues, createScenePresetSwitchContext, resolveSceneSwitchSettings } from "./scene_prompt_switches.js";
 import {
     DEFAULT_SELECTED_JSON,
     MATRIX_DEFAULT_JSON,
@@ -7371,8 +7371,11 @@ function scenePromptSourceLocalCacheKey(node) {
             if (name === "switch_values") {
                 const vector = Array.isArray(value) ? value : value?.values;
                 if (Array.isArray(vector) && vector.length === 10 && vector.every((entry) => typeof entry === "boolean")
-                    && (Array.isArray(value) || Object.keys(value).length === 1)) {
-                    signature.push("switch_vector", Array.isArray(value), ...vector);
+                    && (Array.isArray(value) || Object.keys(value).every(key => ["values", "by_id"].includes(key)))
+                    && (value?.by_id === undefined || value.by_id && typeof value.by_id === "object" && !Array.isArray(value.by_id)
+                        && Object.values(value.by_id).every(entry => typeof entry === "boolean"))) {
+                    signature.push("switch_bundle", Array.isArray(value), ...vector);
+                    for (const id of Object.keys(value?.by_id || {}).sort()) signature.push(id, value.by_id[id]);
                     continue;
                 }
             }
@@ -7404,7 +7407,7 @@ function scenePromptSourceLocalCacheKey(node) {
         return finish({ type: "matrix",
             matrix_json: matrixJson,
             preset_revisions: node.sceneMatrixPresetDependencies.rows.map(row =>
-                `${row.preset_id}:${scenePresetDisplayGraphs.get(row.preset_id)?.metadata?.sha256 || ""}`).join("|"),
+                `${row.preset_id}:${scenePresetDisplayGraphs.get(row.preset_id)?.metadata?.sha256 || ""}:${scenePresetSwitchIds(sceneMatrixPreparedPresets.get(scenePresetDisplayGraphs.get(row.preset_id)) || scenePresetDisplayGraphs.get(row.preset_id), false).map(encodeURIComponent).join(",")}`).join("|"),
         });
     }
     if (isScenePathNode(node)) {
@@ -7439,12 +7442,12 @@ function scenePromptSourceLocalCacheKey(node) {
         const preset = node.scenePresetGraph || scenePresetDisplayGraphs.get(presetId);
         return finish({ type: "preset_reference", preset_id: presetId,
             snapshot: preset?.metadata?.sha256 || "", local_revision: node.scenePresetRevision || 0,
-            switch_settings_json: findWidget(node, "switch_settings_json")?.value ?? "[]" });
+            switch_settings_json: findWidget(node, "switch_settings_json")?.value ?? "[]", switch_ids: scenePresetSwitchIds(preset, false) });
     }
     if (isScenePresetInputNode(node)) return finish({ type: "preset_input",
-        switch_values: findWidget(node, "switch_values")?.value ?? node.properties?.scene_switch_values ?? null });
+        switch_values: findWidget(node, "switch_values")?.value ?? node.properties?.scene_switch_values ?? null, switch_ids_json: findWidget(node, "switch_ids_json")?.value ?? "[]" });
     if (nodeClassName(node) === "ScenePromptMakeSwitch") return finish({ type: "make_switch",
-        switch_values_json: findWidget(node, "switch_values_json")?.value ?? "[]" });
+        switch_values_json: findWidget(node, "switch_values_json")?.value ?? "[]", switch_ids_json: findWidget(node, "switch_ids_json")?.value ?? "[]" });
     if (isSceneSwitch(node)) return finish({ type: "switch", value: findWidget(node, "switch")?.value });
     if (isScenePromptCallbackNode(node)) return finish({ type: "callback" });
     if (isSceneApplyModelNode(node) || isSceneApplyLoraNode(node)) {
@@ -7579,7 +7582,7 @@ function scenePresetStats(presetId, upstream, stack = new Set(), preferredPreset
                 result = sceneStatsQueue([result], hasSource);
             } else if (node.class_type === "ScenePresetReference") {
                 result = scenePresetStats(String(apiInput(node, "preset_id") || ""), source("scene_prompt"), nextStack,
-                    preset?.scenePresetChildren?.get(String(nodeId)) || null, switches.childValues(node));
+                    preset?.scenePresetChildren?.get(String(nodeId)) || null, switches.childValues(node, preset?.scenePresetChildren?.get(String(nodeId)) || scenePresetDisplayGraphs.get(String(apiInput(node, "preset_id") || ""))));
             } else if (node.class_type === "SceneApplyModel" || node.class_type === "SceneApplyLora") {
                 result = source("scene_prompt") || sceneStatsSeed();
             } else if (node.class_type === "ScenePromptCallback") {
@@ -7790,7 +7793,7 @@ function scenePromptStats(node, seen = new Set(), memo = new Map()) {
         const presetGraph = scenePresetGraphNodes(node.scenePresetGraph || scenePresetDisplayGraphs.get(presetId));
         if (sceneQueueBoundaryInNode(node) || Object.values(presetGraph || {}).some((entry) => entry?.class_type === "ScenePromptRandomRoute"))
             return finish(sceneScheduleForNode(node).stats);
-        return finish(scenePresetStats(presetId, base, new Set(), node.scenePresetGraph || null, sceneLiveReferenceSwitchValues(node)));
+        return finish(scenePresetStats(presetId, base, new Set(), node.scenePresetGraph || null, sceneLiveReferenceSwitchValues(node, node.scenePresetGraph || scenePresetDisplayGraphs.get(String(findWidget(node, "preset_id")?.value || "")))));
     }
     if (isScenePromptCallbackNode(node)) {
         return finish(upstream ? scenePromptStats(upstream, new Set(seen), memo) : sceneStatsSeed());
@@ -8398,7 +8401,7 @@ function sceneScheduleMatrixPresets(base, rows, stack, instancePath, incoming) {
             if (!sceneMatrixPreparedPresets.has(definition)) sceneMatrixPreparedPresets.set(definition,
                 preparePresetReference({ widgets: [{ name: "preset_id", value: row.preset_id }] }, scenePresetDisplayGraphs).root);
             child = sceneScheduleForPreset(row.preset_id, seed, stack, sceneMatrixPreparedPresets.get(definition), `${instancePath}/rows/${row.row_id}`,
-                resolveSceneSwitchSettings(incoming, row.switch_settings_json));
+                resolveSceneSwitchSettings(incoming, row.switch_settings_json, scenePresetSwitchIds(definition)));
         }
         plans.push(sceneScheduleMatrix(child, [row], true));
     }
@@ -8454,7 +8457,7 @@ function sceneScheduleForPreset(presetId, upstream, stack = new Set(), preferred
                     : sceneScheduleMap(base, (item) => item, clampSceneCount(switches.scalar(entry, "batch_size", "number", 1), 1));
             } else if (entry.class_type === "ScenePresetReference") {
                 plan = sceneScheduleForPreset(apiInput(entry, "preset_id"), source("scene_prompt"), nextStack,
-                    preset?.scenePresetChildren?.get(String(nodeId)) || null, `${instancePath}/${nodeId}`, switches.childValues(entry));
+                    preset?.scenePresetChildren?.get(String(nodeId)) || null, `${instancePath}/${nodeId}`, switches.childValues(entry, preset?.scenePresetChildren?.get(String(nodeId)) || scenePresetDisplayGraphs.get(String(apiInput(entry, "preset_id") || ""))));
             } else if (entry.class_type === "ScenePromptRandomRoute") {
                 let weights;
                 try { weights = JSON.parse(String(apiInput(entry, "weights_json") || "")); } catch { weights = null; }
@@ -8478,7 +8481,7 @@ function sceneScheduleForPreset(presetId, upstream, stack = new Set(), preferred
                 const configured = parseMatrixStateValue(apiInput(entry, "matrix_json")).sets;
                 const enabled = configured.filter((row) => row.enabled);
                 plan = enabled.some(row => row.row_kind === "preset")
-                    ? sceneScheduleMatrixPresets(base, enabled, nextStack, `${instancePath}/${nodeId}`, switches.childValues(entry))
+                    ? sceneScheduleMatrixPresets(base, enabled, nextStack, `${instancePath}/${nodeId}`, switches.childValues(entry, preset?.scenePresetChildren?.get(String(nodeId)) || scenePresetDisplayGraphs.get(String(apiInput(entry, "preset_id") || ""))))
                     : sceneScheduleMatrix(base, enabled, configured.length > 0);
             } else if (entry.class_type === "ScenePrompter") {
                 const base = source("scene_prompt") || sceneSchedulePlan([sceneScheduleRun({ parts: [], count: 1, row: emptyMatrixRow() })]);
@@ -8563,7 +8566,7 @@ function sceneScheduleForNode(node, seen = new Set(), outputSlot = 0) {
         const base = upstream ? sceneScheduleForLinkedInput(node, "scene_prompt", new Set(seen))
             : sceneSchedulePlan([sceneScheduleRun({ parts: [], count: 1, row: emptyMatrixRow() })]);
         return finish(sceneScheduleForPreset(findWidget(node, "preset_id")?.value, base,
-            new Set(), node.scenePresetGraph || null, String(node.id), sceneLiveReferenceSwitchValues(node)));
+            new Set(), node.scenePresetGraph || null, String(node.id), sceneLiveReferenceSwitchValues(node, node.scenePresetGraph || scenePresetDisplayGraphs.get(String(findWidget(node, "preset_id")?.value || "")))));
     }
     if (isScenePromptMergeNode(node)) {
         const sources = connectedScenePromptSourcesForMerge(node);
@@ -8662,7 +8665,7 @@ function sceneQueueBoundaryInPreset(presetId, upstream, stack = new Set(), prefe
             try {
                 const nested = sceneQueueBoundaryInPreset(apiInput(entry, "preset_id"),
                     visit(apiLink(apiInput(entry, "scene_prompt"))), nextStack,
-                    preset?.scenePresetChildren?.get(String(nodeId)) || null, switches.childValues(entry));
+                    preset?.scenePresetChildren?.get(String(nodeId)) || null, switches.childValues(entry, preset?.scenePresetChildren?.get(String(nodeId)) || scenePresetDisplayGraphs.get(String(apiInput(entry, "preset_id") || ""))));
                 if (nested !== null) return finish(nested);
             } catch { return finish(false); }
         }
@@ -8686,7 +8689,7 @@ function sceneQueueBoundaryInNode(node, visiting = new Set(), completed = new Ma
     if (isScenePresetReferenceNode(node)) {
         const inherited = sceneQueueBoundaryInNode(scenePromptInputSource(node), visiting, completed);
         const inPreset = sceneQueueBoundaryInPreset(findWidget(node, "preset_id")?.value,
-            inherited, new Set(), node.scenePresetGraph || null, scenePromptSettingsError(node) ? undefined : sceneLiveReferenceSwitchValues(node));
+            inherited, new Set(), node.scenePresetGraph || null, scenePromptSettingsError(node) ? undefined : sceneLiveReferenceSwitchValues(node, node.scenePresetGraph || scenePresetDisplayGraphs.get(String(findWidget(node, "preset_id")?.value || ""))));
         return finish(inPreset === null ? inherited : inPreset);
     }
     if (isScenePromptMergeNode(node)) return finish(connectedScenePromptSourcesForMerge(node)
@@ -8938,7 +8941,7 @@ function sceneEmptyLatentConfig(node) {
 function scenePromptSettingsError(node) {
     try {
         if (isSceneSwitch(node)) sceneLiveSwitchSelection(node);
-        if (isScenePresetReferenceNode(node)) sceneLiveReferenceSwitchValues(node);
+        if (isScenePresetReferenceNode(node)) sceneLiveReferenceSwitchValues(node, node.scenePresetGraph || scenePresetDisplayGraphs.get(String(findWidget(node, "preset_id")?.value || "")));
     } catch (error) { return error.message; }
     if (isScenePromptCounterNode(node) && (scenePromptCounterCount(node) === null
         || scenePromptCounterDownstreamEnabled(node) === null)) {
@@ -9954,7 +9957,7 @@ function applyScenePresetSwitchBindings(apiGraph, graph) {
         const values = properties?.scene_switch_values;
         if (promptNode?.class_type === "ScenePresetInput" && values !== undefined) {
             promptNode.inputs ||= {};
-            promptNode.inputs.switch_values = { values: [...values] };
+            promptNode.inputs.switch_values = sceneSwitchBundle(values);
         }
         if (promptNode?.class_type === "ScenePromptCounter" && properties?.scene_prompt_trace_kind === "whole") {
             promptNode.inputs ||= {};
@@ -9979,7 +9982,7 @@ function installScenePresetSwitchBindings() {
         const bindings = new Map((this.graph?._nodes || [])
             .filter((node) => ["ScenePresetInput", "ScenePromptCounter", "ScenePromptRandomRoute"].includes(nodeClassName(node)))
             .map((node) => [String(node.id), { properties: {
-                scene_switch_values: node.properties?.scene_switch_values?.slice(),
+                scene_switch_values: node.properties?.scene_switch_values === undefined ? undefined : sceneSwitchBundle(node.properties.scene_switch_values),
                 scene_prompt_trace_kind: node.properties?.scene_prompt_trace_kind,
                 scene_filename_part: node.properties?.scene_filename_part,
                 scene_random_seed: node.properties?.scene_random_seed ? { ...node.properties.scene_random_seed } : undefined,
@@ -13107,10 +13110,11 @@ function layoutScenePresetSwitchOutputs(node) {
 }
 
 function commitScenePresetSwitchValue(node, name, index, value) {
-    const isName = name === "switch_names_json";
-    const parse = isName ? sceneSwitchNames : name === "switch_values_json" ? sceneMakeSwitchValues : sceneSwitchSettings;
+    const isName = name === "switch_names_json", isID = name === "switch_ids_json";
+    const parse = isName ? sceneSwitchNames : isID ? raw => sceneSwitchIds(raw, false) : name === "switch_values_json" ? sceneMakeSwitchValues : sceneSwitchSettings;
     const values = parse(findWidget(node, name)?.value);
     if (isName) value = value.trim() || `スイッチ${index + 1}`;
+    if (isID) value = value.trim();
     if (values[index] === value) return false;
     values[index] = value;
     const saved = isName ? values.map((entry, i) => entry === `スイッチ${i + 1}` ? "" : entry) : values;
@@ -13127,30 +13131,46 @@ function commitScenePresetSwitchValue(node, name, index, value) {
     });
 }
 
-function bindSceneSwitchNameInput(input, node, index) {
-    const commit = () => commitScenePresetSwitchValue(node, "switch_names_json", index, input.value);
-    input.addEventListener("input", (event) => { if (!event.isComposing) commit(); });
+function bindSceneSwitchNameInput(input, node, index, name = "switch_names_json") {
+    const graph = node.graph;
+    const commit = () => { if (input.isConnected && node.graph === graph) commitScenePresetSwitchValue(node, name, index, input.value); };
+    input.addEventListener("input", (event) => { input.setCustomValidity(""); if (!event.isComposing) commit(); });
     input.addEventListener("compositionend", commit);
+    if (name === "switch_ids_json") input.addEventListener("blur", () => {
+        if (!input.isConnected || node.graph !== graph) return;
+        try { sceneSwitchIds(findWidget(node, name)?.value); input.setCustomValidity(""); }
+        catch (error) { input.setCustomValidity(error.message); input.reportValidity(); }
+    });
+}
+
+function createSceneSwitchIdentityInputs(node, index, name, make = false) {
+    const fields = document.createElement("div"); fields.className = "pc-switch-identity";
+    const ids = sceneSwitchIds(findWidget(node, "switch_ids_json")?.value, false);
+    for (const [field, caption, value] of [["switch_ids_json", "ID", ids[index]], ["switch_names_json", "名前", name]]) {
+        const label = document.createElement("label"); label.textContent = `${index + 1}: ${caption}`;
+        const input = document.createElement("input"); input.className = "pc-searchbox";
+        input.id = `scene-switch-${node.id}-${field}-${index}-${popupRequestIntent}`; input.name = `${field}_${index + 1}`; label.htmlFor = input.id;
+        input.value = field === "switch_names_json" && value === `スイッチ${index + 1}` ? "" : value;
+        if (field === "switch_ids_json") {
+            input.dataset.sceneSwitchId = String(index + 1); input.spellcheck = false; input.autocapitalize = "none";
+            input.placeholder = "空欄は引継ぎなし";
+        } else {
+            if (make) input.dataset.sceneSwitchName = String(index + 1); else input.dataset.sceneSwitchIndex = String(index + 1);
+            input.placeholder = `スイッチ${index + 1}`;
+        }
+        bindSceneSwitchNameInput(input, node, index, field); label.append(input); fields.append(label);
+    }
+    return fields;
 }
 
 function openScenePresetSwitchNames(node) {
     const popup = openPopupShell(node, "スイッチ名設定", { hideReload: true, hideClear: true });
     popup.dataset.scenePresetSwitchModal = "names";
+    const note=document.createElement("p");note.textContent="IDは名前とは独立した照合用の値です。空欄は引継ぎなし。";popup.append(note);
     const names = sceneSwitchNames(findWidget(node, "switch_names_json")?.value);
     const list = document.createElement("div");
     list.className = "pc-popup-list";
-    names.forEach((name, index) => {
-        const row = document.createElement("label");
-        row.className = "pc-toolbar";
-        row.textContent = `${index + 1}: `;
-        const input = document.createElement("input");
-        input.className = "pc-searchbox";
-        input.dataset.sceneSwitchIndex = String(index + 1);
-        input.value = name === `スイッチ${index + 1}` ? "" : name;
-        input.placeholder = `スイッチ${index + 1}`;
-        bindSceneSwitchNameInput(input, node, index);
-        row.appendChild(input); list.appendChild(row);
-    });
+    names.forEach((name, index) => { list.append(createSceneSwitchIdentityInputs(node, index, name)); });
     popup.appendChild(list);
 }
 
@@ -13158,12 +13178,9 @@ function scenePresetSwitchMappingLabels(node, selectedId = undefined) {
     const presetId = String(selectedId ?? findWidget(node, "preset_id")?.value ?? "");
     const preset = node.scenePresetGraph || scenePresetDisplayGraphs.get(presetId);
     const target = Object.values(scenePresetGraphNodes(preset) || {}).find((entry) => entry.class_type === "ScenePresetInput");
-    const origin = sceneLiveSwitchSource(node, "switches");
     return {
         target: sceneSwitchNames(apiInput(target, "switch_names_json")),
-        source: sceneSwitchNames((isScenePresetInputNode(origin?.source) && origin.slot === 11
-            || nodeClassName(origin?.source) === "ScenePromptMakeSwitch" && origin.slot === 0)
-            ? findWidget(origin.source, "switch_names_json")?.value : undefined),
+        ids: sceneSwitchIds(apiInput(target, "switch_ids_json"), false),
         connected: linkedInput(node, "switches")?.link != null,
     };
 }
@@ -13177,21 +13194,20 @@ function openScenePresetSwitchSettings(node, options = {}) {
     list.className = "pc-popup-list";
     const note = document.createElement("p");
     note.className = "pc-candidate-desc";
-    note.textContent = labels.connected ? "接続元の入力スイッチを、子Presetの各スイッチへ割り当てます。"
-        : "switches入力は未接続です。入力スイッチ1〜10はすべてOFFとして扱います。";
+    note.textContent = labels.connected ? "同じIDの値を引き継ぎます。IDがないスイッチや一致しないIDはOFFです。"
+        : "switches入力は未接続です。IDで引き継ぐ設定はOFFとして扱います。";
     list.appendChild(note);
     settings.forEach((setting, index) => {
         const row = document.createElement("label"); row.className = "pc-toolbar";
-        row.textContent = `設定先 ${index + 1}: ${labels.target[index]}`;
+        row.textContent = `設定先 ${index + 1}: ${labels.target[index]} / ID: ${labels.ids[index] || "未設定"}`;
         const select = document.createElement("select"); select.className = "pc-searchbox";
         select.dataset.sceneSwitchIndex = String(index + 1);
-        for (const [value, text] of [["false", "OFF"], ["true", "ON"], ...labels.source.map((name, sourceIndex) =>
-            [String(sourceIndex + 1), `入力 ${sourceIndex + 1}: ${name}${labels.connected ? "" : " (OFF)"}`])]) {
+        for (const [value, text] of [["null", "IDで引き継ぐ"], ["true", "ON"], ["false", "OFF"]]) {
             const option = document.createElement("option"); option.value = value; option.textContent = text; select.appendChild(option);
         }
         select.value = String(setting);
         select.addEventListener("change", () => (options.onChange || ((index, value) => commitScenePresetSwitchValue(node, "switch_settings_json", index, value)))(index,
-            select.value === "true" ? true : select.value === "false" ? false : Number(select.value)));
+            select.value === "true" ? true : select.value === "false" ? false : null));
         row.appendChild(select); list.appendChild(row);
     });
     popup.appendChild(list);
@@ -13200,19 +13216,13 @@ function openScenePresetSwitchSettings(node, options = {}) {
 function openSceneMakeSwitchSettings(node) {
     const popup = openPopupShell(node, "スイッチ設定", { hideReload: true, hideClear: true });
     popup.dataset.scenePresetSwitchModal = "make";
+    const note=document.createElement("p");note.textContent="IDは名前とは独立した照合用の値です。空欄は引継ぎなし。";popup.append(note);
     const names = sceneSwitchNames(findWidget(node, "switch_names_json")?.value);
     const values = sceneMakeSwitchValues(findWidget(node, "switch_values_json")?.value);
     const list = document.createElement("div"); list.className = "pc-popup-list";
     names.forEach((name, index) => {
         const row = document.createElement("div"); row.className = "pc-switch-row";
-        const label = document.createElement("label"); label.className = "pc-switch-name";
-        const number = document.createElement("span"); number.textContent = String(index + 1);
-        const input = document.createElement("input"); input.className = "pc-searchbox";
-        input.dataset.sceneSwitchName = String(index + 1);
-        input.value = name === `スイッチ${index + 1}` ? "" : name;
-        input.placeholder = `スイッチ${index + 1}`;
-        bindSceneSwitchNameInput(input, node, index);
-        label.append(number, input);
+        const label = createSceneSwitchIdentityInputs(node, index, name, true);
         const toggle = createButton("", "pc-switch-toggle");
         toggle.type = "button"; toggle.setAttribute("role", "switch");
         toggle.setAttribute("aria-label", `スイッチ${index + 1}`);
@@ -13237,6 +13247,7 @@ function openSceneMakeSwitchSettings(node) {
 function attachSceneMakeSwitch(node) {
     injectStyle();
     removeInternalInputSockets(node, { visibleNames: new Set(), removeAllExceptVisible: true });
+    hideWidget(findWidget(node, "switch_ids_json"));
     hideWidget(findWidget(node, "switch_names_json"));
     hideWidget(findWidget(node, "switch_values_json"));
     if (node.outputs?.[0]) node.outputs[0].label = "スイッチ一式";
@@ -13258,6 +13269,7 @@ function attachScenePresetInput(node) {
         node.sceneSwitchLayoutInstalled = true;
     }
     removeInternalInputSockets(node, { visibleNames: new Set(), removeAllExceptVisible: true });
+    hideWidget(findWidget(node, "switch_ids_json"));
     hideWidget(findWidget(node, "switch_names_json"));
     hideWidget(findWidget(node, "switch_values"));
     addSceneButton(node, "preset_switch_names", "スイッチ名設定", () => openScenePresetSwitchNames(node));
@@ -14310,8 +14322,8 @@ app.registerExtension({
 
         if (["ScenePresetInput", "ScenePresetReference", "ScenePromptMakeSwitch"].includes(nodeData.name)) {
             const configure = nodeType.prototype.configure, serialize = nodeType.prototype.serialize;
-            const names = nodeData.name === "ScenePresetInput" ? ["switch_names_json"]
-                : nodeData.name === "ScenePromptMakeSwitch" ? ["switch_names_json", "switch_values_json"]
+            const names = nodeData.name === "ScenePresetInput" ? ["switch_names_json", "switch_ids_json"]
+                : nodeData.name === "ScenePromptMakeSwitch" ? ["switch_names_json", "switch_values_json", "switch_ids_json"]
                 : ["preset_id", "run_handle", "llm_presets_json", "switch_settings_json", "filename_enabled"];
             nodeType.prototype.configure = function (config, ...args) {
                 if (nodeData.name === "ScenePresetInput") {

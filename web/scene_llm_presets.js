@@ -86,6 +86,7 @@ export function preparePresetReference(reference, definitions) {
         if (!inherited["."]) prepared.sharedEntries.set(id, definition);
         if (!definition || String(definition.metadata?.preset_id) !== id) return null;
         const preset = { ...definition };
+        Object.defineProperty(preset, "scenePresetSwitchInput", {value:Object.values(definition.api_graph.output).find(node=>node?.class_type==="ScenePresetInput")});
         if (inherited["."]) prepared.localPaths.add(path);
         const children = new Map();
         Object.defineProperty(preset, "scenePresetChildren", { value: children });

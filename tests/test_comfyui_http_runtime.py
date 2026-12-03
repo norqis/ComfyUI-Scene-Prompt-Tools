@@ -634,10 +634,15 @@ def _switch_workflow_for_graph(graph):
     for node in workflow["nodes"]:
         values = graph[str(node["id"])]["inputs"]
         if node["type"] == "ScenePresetInput":
-            node["widgets_values"] = [values.get("switch_names_json", "[]")]
-            node["widgets_values_named"] = {"switch_names_json": values.get("switch_names_json", "[]")}
+            node["widgets_values"] = [values.get("switch_names_json", "[]"), values.get("switch_ids_json", "[]")]
+            node["widgets_values_named"] = {"switch_names_json": values.get("switch_names_json", "[]"), "switch_ids_json": values.get("switch_ids_json", "[]")}
             if "switch_values" in values:
-                node["properties"] = {"scene_switch_values": copy.deepcopy(values["switch_values"]["values"])}
+                node["properties"] = {"scene_switch_values": copy.deepcopy(values["switch_values"])}
+        elif node["type"] == "ScenePromptMakeSwitch":
+            fields = ["switch_names_json", "switch_values_json", "switch_ids_json"]
+            node["widgets_values_named"] = {name: values.get(name, "[]") for name in fields}
+            node["widgets_values"] = [node["widgets_values_named"][name] for name in fields]
+            node["outputs"][0].update(name="switches", type="SCENE_SWITCHES")
         elif node["type"] == "ScenePresetReference":
             node["widgets_values_named"] = {"preset_id": values["preset_id"],
                 "switch_settings_json": values.get("switch_settings_json", "[]")}
@@ -1385,7 +1390,7 @@ NODE_CLASS_MAPPINGS = {
 
         with _CallbackReceiver() as receiver:
             leaf = {
-                "1": {"class_type": "ScenePresetInput", "inputs": {"switch_names_json": '["子1", "同名", "同名"]'}},
+                "1": {"class_type": "ScenePresetInput", "inputs": {"switch_names_json": '["子1", "同名", "同名"]', "switch_ids_json": '["","","choice"]'}},
                 "2": {"class_type": "ScenePrompter", "inputs": {**_scene_prompt_inputs(), "scene_prompt": ["1", 0], "positive_base": "switch_false", "randomize": False}},
                 "3": {"class_type": "ScenePrompter", "inputs": {**_scene_prompt_inputs(), "scene_prompt": ["1", 0], "positive_base": "switch_true", "randomize": False}},
                 "4": {"class_type": "ScenePromptCallbackRequest", "inputs": {"method": "POST", "url": receiver.url,
@@ -1402,13 +1407,13 @@ NODE_CLASS_MAPPINGS = {
             middle = {
                 "1": {"class_type": "ScenePresetInput", "inputs": {"switch_names_json": '["中1", "中2"]'}},
                 "2": {"class_type": "ScenePresetReference", "inputs": {"preset_id": "http-switch-leaf", "switches": ["1", 11],
-                    "switch_settings_json": json.dumps([False, False, 1, False, False, False, False, False, False, False])}},
+                    "switch_settings_json": json.dumps([None] * 10)}},
                 "3": {"class_type": "ScenePresetOutput", "inputs": {"scene_prompt": ["2", 0]}},
             }
             outer = {
-                "1": {"class_type": "ScenePresetInput", "inputs": {"switch_names_json": '["親1", "親2"]'}},
+                "1": {"class_type": "ScenePresetInput", "inputs": {"switch_names_json": '["親1", "親2"]', "switch_ids_json": '["choice"]'}},
                 "2": {"class_type": "ScenePresetReference", "inputs": {"preset_id": "http-switch-middle", "switches": ["1", 11],
-                    "switch_settings_json": json.dumps([2, 1, 3, 4, 5, 6, 7, 8, 9, 10])}},
+                    "switch_settings_json": json.dumps([None] * 10)}},
                 "3": {"class_type": "ScenePresetOutput", "inputs": {"scene_prompt": ["2", 0]}},
             }
             for preset_id, definition, output_id in (("http-switch-leaf", leaf, "11"), ("http-switch-middle", middle, "3"), ("http-switch-outer", outer, "3")):
@@ -1417,9 +1422,9 @@ NODE_CLASS_MAPPINGS = {
             marker = self.base / "switch-mapped-results.json"
             graph = {
                 "1": {"class_type": "ScenePresetInput", "inputs": {"switch_names_json": '["外部1", "外部2"]',
-                    "switch_values": {"values": [True, False, False, False, False, False, False, False, False, False]}}},
+                    "switch_values": {"values": [True, False, False, False, False, False, False, False, False, False], "by_id":{"choice":True}}}},
                 "2": {"class_type": "ScenePresetReference", "inputs": {"preset_id": "http-switch-outer", "switches": ["1", 11], "switch_settings_json": json.dumps([False] * 10)}},
-                "3": {"class_type": "ScenePresetReference", "inputs": {"preset_id": "http-switch-outer", "switches": ["1", 11], "switch_settings_json": json.dumps([2, 1, 3, 4, 5, 6, 7, 8, 9, 10])}},
+                "3": {"class_type": "ScenePresetReference", "inputs": {"preset_id": "http-switch-outer", "switches": ["1", 11], "switch_settings_json": json.dumps([None] * 10)}},
                 "4": {"class_type": "ScenePrompterQueue", "inputs": {"scene_prompt1": ["2", 0], "scene_prompt2": ["3", 0]}},
                 "5": {"class_type": "ScenePromptCounter", "inputs": {"scene_prompt": ["4", 0], "count": 1}},
                 "6": {"class_type": "ScenePrompterExpand", "inputs": {"scene_prompt": ["5", 0], "current_index": 0, "seed_base": 19, "run_id": "http-switch", "timestamp_dir": False}},
@@ -1441,7 +1446,7 @@ NODE_CLASS_MAPPINGS = {
                     self._queue_callback_graph(graph, handle, workflow, claim_run=index == 0)
                     observed.append(json.loads(marker.read_text(encoding="utf-8"))[0])
                     if index == 0:
-                        graph["1"]["inputs"]["switch_values"] = {"values": [False] * 10}
+                        graph["1"]["inputs"]["switch_values"] = {"values": [False] * 10,"by_id":{"choice":False}}
                         graph["2"]["inputs"]["switch_settings_json"] = json.dumps([True] * 10)
                         graph["3"]["inputs"]["switch_settings_json"] = json.dumps([False] * 10)
                 self.assertEqual(observed, ["switch_false"] * 2 + ["switch_true"] * 3,
@@ -1483,11 +1488,12 @@ NODE_CLASS_MAPPINGS = {
                             self.assertEqual(node["outputs"][11]["type"], "SCENE_SWITCHES")
                             if str(node["id"]) == "1":
                                 continue  # The live parent becomes unused after both References are inlined.
-                            binding = replay[str(node["id"])]["inputs"]["switch_values"]["values"]
+                            binding = replay[str(node["id"])]["inputs"]["switch_values"]
                             self.assertEqual(node["properties"]["scene_switch_values"], binding,
                                 "inlined bundle edges become child occurrence bindings with the same frozen values")
-                            self.assertEqual(len(binding), 10)
-                            self.assertTrue(all(isinstance(value, bool) for value in binding))
+                            self.assertEqual(len(binding["values"]), 10)
+                            self.assertTrue(all(isinstance(value, bool) for value in binding["values"]))
+                            self.assertIn("choice",binding["by_id"],"unknown IDs survive ID-less intermediate Presets")
                         leaf_inputs = [node["inputs"] for node in replay.values() if node["class_type"] == "ScenePresetInput"
                             and node["inputs"].get("switch_names_json") == '["子1", "同名", "同名"]']
                         self.assertEqual(len(leaf_inputs), 2)
@@ -2684,7 +2690,7 @@ NODE_CLASS_MAPPINGS = {
 
     def test_http_make_switch_top_level_and_nested_native_execution(self):
         child = {
-            "100": {"class_type": "ScenePresetInput", "inputs": {}},
+            "100": {"class_type": "ScenePresetInput", "inputs": {"switch_ids_json":'["choice"]'}},
             "101": {"class_type": "ScenePrompter", "inputs": {**_scene_prompt_inputs(), "scene_prompt": ["100", 0], "positive_base": "maker_off"}},
             "102": {"class_type": "ScenePrompter", "inputs": {**_scene_prompt_inputs(), "scene_prompt": ["100", 0], "positive_base": "maker_on"}},
             "103": {"class_type": "ScenePromptCounter", "inputs": {"scene_prompt": ["101", 0], "count": 3}},
@@ -2699,7 +2705,7 @@ NODE_CLASS_MAPPINGS = {
             for enabled, total, positive in ((False, 3, "maker_off"), (True, 7, "maker_on")):
                 with self.subTest(nested=nested, enabled=enabled):
                     maker = {"class_type": "ScenePromptMakeSwitch", "inputs": {
-                        "switch_names_json": '["Branch"]', "switch_values_json": json.dumps([enabled] + [False] * 9)}}
+                        "switch_names_json": '["Branch"]', "switch_ids_json": '["choice"]', "switch_values_json": json.dumps([enabled] + [False] * 9)}}
                     parent = {
                         "100": {"class_type": "ScenePresetInput", "inputs": {}}, "108": maker,
                         "107": {"class_type": "ScenePresetReference", "inputs": {"preset_id": "maker-child", "scene_prompt": ["100", 0], "switches": ["108", 0]}},
