@@ -408,17 +408,19 @@ class RealComfyUISmokeTests(unittest.TestCase):
         self.assertEqual(input_type.RETURN_NAMES, ("scene_prompt",) + tuple(f"switch_{index}" for index in range(1, 11)) + ("switches",))
         self.assertEqual(input_type.INPUT_TYPES()["optional"]["switch_names_json"][0], "STRING")
         self.assertEqual(input_type.INPUT_TYPES()["optional"]["switch_values"][0], "SCENE_SWITCHES")
+        self.assertEqual(input_type.INPUT_TYPES()["optional"]["switch_ids_json"][0], "STRING")
         self.assertEqual(reference_type.INPUT_TYPES()["optional"]["switches"][0], "SCENE_SWITCHES")
         self.assertEqual(reference_type.INPUT_TYPES()["optional"]["switch_settings_json"][0], "STRING")
         defaults = input_type().build()
         self.assertEqual(defaults[1:11], (False,) * 10)
-        self.assertEqual(tuple(defaults[11]), (False,) * 10)
+        self.assertEqual(defaults[11], {"values": [False] * 10, "by_id": {}})
         values = (True, False, True, False, False, True, False, True, False, True)
-        named = input_type().build(switch_values=values, switch_names_json='["重複", "重複", "", "日本語"]')
+        named = input_type().build(switch_values=values, switch_names_json='["重複", "重複", "", "日本語"]', switch_ids_json='["choice"]')
         self.assertEqual(named[1:11], values)
-        self.assertEqual(tuple(named[11]), values, "display names cannot alter effective runtime values")
+        self.assertEqual(named[11], {"values": list(values), "by_id": {}}, "display names and configured IDs cannot synthesize named values from a legacy local vector")
         transported = input_type().build(switch_values={"values": list(values)})
         self.assertEqual(transported[1:11], values, "internal literal transport remains valid to ComfyUI's link validator")
+        self.assertEqual(transported[11], {"values": list(values), "by_id": {}})
 
     def _execute_native_switch_graph(self, graph, executor=None, allowed_models=()):
         import execution
@@ -542,7 +544,7 @@ class RealComfyUISmokeTests(unittest.TestCase):
     def test_nested_mapped_switch_native_expansion_duplicate_reference_cache_and_no_inheritance(self):
         presets = sys.modules["scene_prompt_tools_smoke.scene_prompt_tools.presets"]
         leaf = {
-            "1": {"class_type": "ScenePresetInput", "inputs": {"switch_names_json": '["入口", "同名", "同名"]'}},
+            "1": {"class_type": "ScenePresetInput", "inputs": {"switch_names_json": '["入口", "同名", "同名"]', "switch_ids_json": '["","","choice"]'}},
             "2": {"class_type": "ScenePrompter", "inputs": _switch_prompt_inputs("leaf_false", ["1", 0])},
             "3": {"class_type": "ScenePrompter", "inputs": _switch_prompt_inputs("leaf_true", ["1", 0])},
             "4": {"class_type": "ScenePromptCounter", "inputs": {"scene_prompt": ["2", 0], "count": 2}},
@@ -553,13 +555,13 @@ class RealComfyUISmokeTests(unittest.TestCase):
         middle = {
             "1": {"class_type": "ScenePresetInput", "inputs": {}},
             "2": {"class_type": "ScenePresetReference", "inputs": {"preset_id": "native-switch-leaf", "switches": ["1", 11],
-                "switch_settings_json": json.dumps([False, False, 1, False, False, False, False, False, False, False])}},
+                "switch_settings_json": json.dumps([None] * 10)}},
             "3": {"class_type": "ScenePresetOutput", "inputs": {"scene_prompt": ["2", 0]}},
         }
         outer = {
-            "1": {"class_type": "ScenePresetInput", "inputs": {}},
+            "1": {"class_type": "ScenePresetInput", "inputs": {"switch_ids_json": '["choice"]'}},
             "2": {"class_type": "ScenePresetReference", "inputs": {"preset_id": "native-switch-middle", "switches": ["1", 11],
-                "switch_settings_json": json.dumps([2, 1, 3, 4, 5, 6, 7, 8, 9, 10])}},
+                "switch_settings_json": json.dumps([None] * 10)}},
             "3": {"class_type": "ScenePresetOutput", "inputs": {"scene_prompt": ["2", 0]}},
         }
         with tempfile.TemporaryDirectory() as directory, mock.patch.object(presets, "preset_directory", return_value=Path(directory)):
@@ -567,17 +569,17 @@ class RealComfyUISmokeTests(unittest.TestCase):
                 presets.save_preset({"preset_id": preset_id, "name": preset_id, "output_node_id": output_id,
                     "api_graph": {"output": nodes}, "workflow": {"nodes": []}})
             graph = {
-                "1": {"class_type": "ScenePresetInput", "inputs": {"switch_values": {"values": [True, False, False, False, False, False, False, False, False, False]}}},
+                "1": {"class_type": "ScenePresetInput", "inputs": {"switch_values": {"values": [True, False, False, False, False, False, False, False, False, False], "by_id": {"choice": True}}}},
                 "2": {"class_type": "ScenePresetReference", "inputs": {"preset_id": "native-switch-outer", "switches": ["1", 11], "switch_settings_json": json.dumps([False] * 10)}},
-                "3": {"class_type": "ScenePresetReference", "inputs": {"preset_id": "native-switch-outer", "switches": ["1", 11], "switch_settings_json": json.dumps([2, 1, 3, 4, 5, 6, 7, 8, 9, 10])}},
+                "3": {"class_type": "ScenePresetReference", "inputs": {"preset_id": "native-switch-outer", "switches": ["1", 11], "switch_settings_json": json.dumps([None] * 10)}},
                 "4": {"class_type": "ScenePrompterQueue", "inputs": {"scene_prompt1": ["2", 0], "scene_prompt2": ["3", 0]}},
                 "expand": {"class_type": "ScenePrompterExpand", "inputs": {"scene_prompt": ["4", 0], "current_index": 0, "seed_base": 9, "run_id": "auto", "timestamp_dir": False}},
                 "sink": {"class_type": "NativeSwitchSink", "inputs": {"positive": ["expand", 0], "scene_info": ["expand", 2]}},
             }
             executor = None
-            for settings, expected_rows in (([2, 1, 3, 4, 5, 6, 7, 8, 9, 10], ["leaf_false"] * 2 + ["leaf_true"] * 3),
+            for settings, expected_rows in (([None] * 10, ["leaf_false"] * 2 + ["leaf_true"] * 3),
                                             ([False] * 10, ["leaf_false"] * 4),
-                                            ([2, 1, 3, 4, 5, 6, 7, 8, 9, 10], ["leaf_false"] * 2 + ["leaf_true"] * 3)):
+                                            ([None] * 10, ["leaf_false"] * 2 + ["leaf_true"] * 3)):
                 graph["3"]["inputs"]["switch_settings_json"] = json.dumps(settings)
                 observed = []
                 for index in range(len(expected_rows)):
