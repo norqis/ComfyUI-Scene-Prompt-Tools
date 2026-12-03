@@ -3570,6 +3570,9 @@ window.__sceneSeedRuntimeTest = {
     assert.equal(await makeIDModal.evaluate(modal=>modal.scrollWidth<=modal.clientWidth),true,'ID editor stays within the 420px modal width');
     const idModalBounds=await makeIDModal.boundingBox();
     assert(idModalBounds.x>=0&&idModalBounds.x+idModalBounds.width<=420,'the entire ID editor stays within the viewport');
+    assert.equal(await makeIDModal.locator('.pc-switch-identity').first().evaluate(fields=>{
+        const labels=[...fields.querySelectorAll('label')];return labels.map(label=>label.querySelector('span').textContent).join('|')==='1 ID:|1 表示名:'&&labels.every(label=>{const caption=label.querySelector('span').getBoundingClientRect(),input=label.querySelector('input').getBoundingClientRect();return caption.right<=input.left&&caption.top>=input.top&&caption.bottom<=input.bottom;});
+    }),true,'ID and display-name labels stay inline to the left at 420px');
     for(const control of [makeIDModal.getByRole('button',{name:'閉じる',exact:true}),makeIDModal.locator('[data-scene-switch-enabled="2"]')]) {
         assert.equal(await control.evaluate(element=>{const box=element.getBoundingClientRect();return box.left>=0&&box.right<=innerWidth&&box.top>=0&&box.bottom<=innerHeight;}),true,'the close button and visible toggle remain fully inside the viewport');
     }

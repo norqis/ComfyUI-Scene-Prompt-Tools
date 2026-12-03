@@ -939,6 +939,21 @@ async function checkPresetSwitchModals(browser, url) {
     assert.equal(await idInput.evaluate(input=>input.labels[0].htmlFor===input.id&&input.name==='switch_ids_json_1'),true);
     assert.equal(await idInput.getAttribute('spellcheck'),'false');assert.equal(await idInput.getAttribute('autocapitalize'),'none');
     assert.equal(await names.locator('input').first().getAttribute('data-scene-switch-id'),'1','ID is above the name in DOM and keyboard order');
+    const inlineFields=async()=>assert.deepEqual(await names.locator('.pc-switch-identity').first().evaluate(fields=>{
+        const labels=[...fields.querySelectorAll('label')],rows=labels.map(label=>{const caption=label.querySelector('span').getBoundingClientRect(),input=label.querySelector('input').getBoundingClientRect();return {left:caption.right<=input.left,aligned:caption.top>=input.top&&caption.bottom<=input.bottom,top:input.top};});
+        return {captions:labels.map(label=>label.querySelector('span').textContent),inline:rows.every(row=>row.left&&row.aligned),order:rows[0].top<rows[1].top};
+    }),{captions:['1 ID:','1 表示名:'],inline:true,order:true},'each label stays left of its input, with ID and display name in two rows');
+    await inlineFields();
+    const inlineViewport=page.viewportSize();
+    await names.getByRole('button',{name:'閉じる',exact:true}).click();
+    await page.setViewportSize({width:420,height:inlineViewport.height});
+    await page.evaluate(()=>window.__scenePromptPopupTestHooks.openScenePresetSwitchNames(window.__switchReplacement));
+    await names.evaluate(async()=>{await new Promise(requestAnimationFrame);await new Promise(requestAnimationFrame);});
+    await inlineFields();
+    assert.equal(await names.evaluate(modal=>{const box=modal.getBoundingClientRect();return box.left>=0&&box.right<=innerWidth&&modal.scrollWidth<=modal.clientWidth;}),true,'the two-row editor fits the 420px viewport');
+    assert.equal(await names.getByRole('button',{name:'閉じる',exact:true}).evaluate(button=>{const box=button.getBoundingClientRect();return box.left>=0&&box.right<=innerWidth&&box.top>=0&&box.bottom<=innerHeight;}),true);
+    if(process.env.SCENE_BROWSER_SCREENSHOTS_DIR)await page.screenshot({path:resolve(process.env.SCENE_BROWSER_SCREENSHOTS_DIR,'switch-inline-labels-420.png')});
+    await page.setViewportSize(inlineViewport);
     const beforeID=await page.evaluate(()=>window.__switchHistory.graphBefore);
     await idInput.evaluate(input=>{input.value='衣装';input.dispatchEvent(new InputEvent('input',{bubbles:true,isComposing:true}));});
     assert.equal(await page.evaluate(()=>window.__switchReplacement.widgets.find(w=>w.name==='switch_ids_json').value),'[]');

@@ -48,8 +48,9 @@ as `__proto__` and `constructor` remain ordinary IDs.
 
 ## Editing
 
-Put a visibly labeled ID input above each existing name input, both in Preset
-Input's name settings and Make Switch settings. Persist edits immediately using
+Keep an ID field row above each display-name field row, both in Preset Input's
+name settings and Make Switch settings. Place each visible label to the left of
+its input, including on narrow screens. Persist edits immediately using
 existing change/history and IME handling. Disable spelling/capitalization changes
 for ID inputs. Keep the existing modal framework, scope checks, fixed ports,
 Boolean connections, bypass, and Reroute support. Reference/Matrix settings show

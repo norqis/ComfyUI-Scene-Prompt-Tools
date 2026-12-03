@@ -13146,8 +13146,8 @@ function bindSceneSwitchNameInput(input, node, index, name = "switch_names_json"
 function createSceneSwitchIdentityInputs(node, index, name, make = false) {
     const fields = document.createElement("div"); fields.className = "pc-switch-identity";
     const ids = sceneSwitchIds(findWidget(node, "switch_ids_json")?.value, false);
-    for (const [field, caption, value] of [["switch_ids_json", "ID", ids[index]], ["switch_names_json", "名前", name]]) {
-        const label = document.createElement("label"); label.textContent = `${index + 1}: ${caption}`;
+    for (const [field, caption, value] of [["switch_ids_json", "ID", ids[index]], ["switch_names_json", "表示名", name]]) {
+        const label = document.createElement("label"), text = document.createElement("span"); text.textContent = `${index + 1} ${caption}:`; label.append(text);
         const input = document.createElement("input"); input.className = "pc-searchbox";
         input.id = `scene-switch-${node.id}-${field}-${index}-${popupRequestIntent}`; input.name = `${field}_${index + 1}`; label.htmlFor = input.id;
         input.value = field === "switch_names_json" && value === `スイッチ${index + 1}` ? "" : value;
