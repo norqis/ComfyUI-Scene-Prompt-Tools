@@ -39,8 +39,8 @@ from .nodes import (
     _parse_matrix_data, _normalize_matrix_sets,
 )
 from .runs import get_run_user_id, require_run_context
-from .switches import (SCENE_SWITCHES_TYPE, switch_values as normalize_switch_values,
-                       switch_binding, switch_names, switch_settings, resolve_switches,
+from .switches import (SCENE_SWITCHES_TYPE, switch_binding as normalize_switch_values,
+                       switch_binding, switch_names, switch_ids, preset_switch_ids, switch_key, switch_settings, resolve_switches,
                        selected_switch_input, ScenePromptMakeSwitch, make_switch_values)
 
 
@@ -262,7 +262,7 @@ def _compact_preset_list_graph(api_graph, local_memo=None):
         "matrix_json", "batch_size", "count", "enable_downstream_count", "prompt_trace_kind", "preset_id", "reverse_scope",
         "order_mode", "alternate_block_size", "downstream_count_mode",
         "weights_json", "preserve_join", "llm_presets_json",
-        "switch_names_json", "switch_settings_json", "switch_values", "switch_values_json", "switch",
+        "switch_names_json", "switch_ids_json", "switch_settings_json", "switch_values", "switch_values_json", "switch",
     }
     # Keep only control strings needed by the compact list. Prompt bodies stay
     # in full definitions even when supplied through a String node.
@@ -675,7 +675,7 @@ def _validate_preset_input_values(nodes):
     for node_id, node in nodes.items():
         class_type = node.get("class_type") if isinstance(node, dict) else None
         if class_type in {BOUNDARY_INPUT, "ComfySwitchNode"} or class_type in SAFE_VALUE_NODE_CLASSES:
-            definitions = ({"switch_names_json": ("STRING",), "switch_values": (SCENE_SWITCHES_TYPE,)} if class_type == BOUNDARY_INPUT
+            definitions = ({"switch_names_json": ("STRING",), "switch_ids_json": ("STRING",), "switch_values": (SCENE_SWITCHES_TYPE,)} if class_type == BOUNDARY_INPUT
                            else {"switch": ("BOOLEAN",), "on_true": (SCENE_PROMPT_TYPE,), "on_false": (SCENE_PROMPT_TYPE,)} if class_type == "ComfySwitchNode"
                            else {"value": (SAFE_VALUE_TYPES[class_type],)})
         else:
@@ -706,6 +706,8 @@ def _validate_preset_input_values(nodes):
             try:
                 if input_name == "switch_names_json":
                     switch_names(value)
+                elif input_name == "switch_ids_json":
+                    switch_ids(value)
                 elif input_name == "switch_settings_json":
                     switch_settings(value)
                 elif input_name == "switch_values":
@@ -1312,7 +1314,7 @@ def _scene_node_value_impl(
         else:
             raw_switches = _node_inputs(node).get("switches")
             incoming = value(raw_switches) if raw_switches is not None else None
-            effective = resolve_switches(incoming, _node_inputs(node).get("switch_settings_json", "[]"))
+            effective = resolve_switches(incoming, _node_inputs(node).get("switch_settings_json", "[]"), preset_switch_ids(_preset_nodes(preset)))
             frozen[reference_path] = effective
         result = _reference_scene_plan(
             preset,
@@ -1462,14 +1464,14 @@ def _evaluate_preset_scene(
         raise ScenePresetError(f"Preset参照が循環しています: {cycle}")
     preset_value_memo = {} if preset_value_memo is None else preset_value_memo
     upstream_key = upstream.get("change_key") if isinstance(upstream, dict) else None
-    memo_key = (preset_id, upstream_key, str(reference_node_id), preset_stack, vector)
+    memo_key = (preset_id, upstream_key, str(reference_node_id), preset_stack, switch_key(vector), preset_switch_ids(_preset_nodes(preset)))
     if memo_key in preset_value_memo:
         return preset_value_memo[memo_key]
     validation = preset.get("_validation") or _validate_preset_graph(_preset_nodes(preset))
     nodes = _preset_nodes(preset)
     input_id = validation["input_id"]
     output_link = validation["output_link"]
-    input_values = {input_id: (upstream if upstream is not None else seed_plan(), *vector, vector)}
+    input_values = {input_id: (upstream if upstream is not None else seed_plan(), *vector["values"], vector)}
     result = _scene_node_value(
         nodes,
         output_link[0],
@@ -1734,7 +1736,7 @@ def expand_preset_reference(
         resolved = {**resolved, "__occurrences__": occurrences}
     frozen = resolved.get("__switch_values__", {})
     effective = (normalize_switch_values(frozen[reference_id]) if reference_id in frozen
-                 else resolve_switches(switches, switch_settings_json))
+                 else resolve_switches(switches, switch_settings_json, preset_switch_ids(_preset_nodes(preset))))
     return _reference_scene_plan(preset, resolved, scene_prompt, user_id, run_handle, (), {},
                                  reference_id, effective, source_node_name, filename_enabled)
 
@@ -1751,12 +1753,14 @@ class ScenePresetInput:
         return {"required": {}, "optional": {
             "switch_names_json": ("STRING", {"default": "[]", "hidden": True}),
             "switch_values": (SCENE_SWITCHES_TYPE, {"hidden": True}),
+            "switch_ids_json": ("STRING", {"default": "[]", "hidden": True}),
         }}
 
-    def build(self, switch_names_json="[]", switch_values=None):
+    def build(self, switch_names_json="[]", switch_values=None, switch_ids_json="[]"):
         switch_names(switch_names_json)
+        switch_ids(switch_ids_json)
         vector = switch_binding(switch_values)
-        return (seed_plan(), *vector, vector)
+        return (seed_plan(), *vector["values"], vector)
 
 
 class ScenePresetOutput:
@@ -1819,9 +1823,9 @@ class ScenePresetReference:
         metadata = preset["metadata"]
         with _PRESET_LOCK:
             frozen = _RUN_SNAPSHOTS[_run_cache_key(run_handle, user_id)].get("switch_values", {})
-            vector = frozen[reference_path] if reference_path in frozen else resolve_switches(kwargs.get("switches"), kwargs.get("switch_settings_json", "[]"))
+            vector = frozen[reference_path] if reference_path in frozen else resolve_switches(kwargs.get("switches"), kwargs.get("switch_settings_json", "[]"), preset_switch_ids(_preset_nodes(preset)))
         filename = str(kwargs.get("source_node_name") or "Scene Preset Reference") if kwargs.get("filename_enabled", False) else ""
-        return f"{metadata['preset_id']}:{metadata['sha256']}:{run_handle}:{tuple(vector)}" + (f":{filename}" if filename else "")
+        return f"{metadata['preset_id']}:{metadata['sha256']}:{run_handle}:{switch_key(vector)}" + (f":{filename}" if filename else "")
 
     def expand(self, preset_id, scene_prompt=None, run_handle="", unique_id=None, source_node_id="", source_node_name="", llm_presets_json="{}", switches=None, switch_settings_json="[]", filename_enabled=False):
         return (expand_preset_reference(

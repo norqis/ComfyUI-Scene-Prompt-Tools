@@ -8,6 +8,7 @@ export async function verifyMakeSwitch(page, screenshotDirectory) {
         const field=(n,name)=>n.widgets.find(w=>w.name===name);
         const link=(a,b,name,slot=0)=>{if(!a.connect(slot,b,b.inputs.findIndex(i=>i.name===name)))throw new Error(`Cannot connect ${name}`);};
         const input=add('ScenePresetInput'), a=add('ScenePrompter'), b=add('ScenePrompter');
+        field(input,'switch_ids_json').value='["choice"]';
         const off=add('ScenePromptCounter'), on=add('ScenePromptCounter'), gate=add('ComfySwitchNode'), output=add('ScenePresetOutput');
         field(off,'count').value=3; field(on,'count').value=7;
         link(input,a,'scene_prompt');link(input,b,'scene_prompt');link(a,off,'scene_prompt');link(b,on,'scene_prompt');
@@ -18,7 +19,8 @@ export async function verifyMakeSwitch(page, screenshotDirectory) {
         app.graph.clear();
         const maker=add('ScenePromptMakeSwitch'), reroute=add('Reroute'), ref=add('ScenePresetReference'), expand=add('ScenePrompterExpand');
         field(ref,'preset_id').value='native-maker-child';field(ref,'preset_id').callback?.('native-maker-child');
-        field(ref,'switch_settings_json').value=JSON.stringify([3,...Array(9).fill(false)]);
+        field(maker,'switch_ids_json').value='["","","choice"]';
+        field(ref,'switch_settings_json').value=JSON.stringify([null,...Array(9).fill(false)]);
         link(maker,reroute,reroute.inputs[0].name);link(reroute,ref,'switches');link(ref,expand,'scene_prompt');
         const ids=Object.fromEntries(Object.entries({maker,ref,expand}).map(([key,n])=>[key,n.id]));
         await app.loadGraphData(app.graph.serialize(),true,true);
@@ -35,6 +37,7 @@ export async function verifyMakeSwitch(page, screenshotDirectory) {
         const prepared=await response.json();if(!response.ok)throw new Error(JSON.stringify(prepared));
         await api.fetchApi('/scene_prompt/runs/release',{method:'POST',body:JSON.stringify({run_handle:prepared.run_handle})});
         return {names:maker.widgets.find(w=>w.name==='switch_names_json').value,values:maker.widgets.find(w=>w.name==='switch_values_json').value,
+            ids:maker.widgets.find(w=>w.name==='switch_ids_json').value, serializedIDs:maker.serialize().widgets_values_named.switch_ids_json,
             inputs:maker.inputs.length,outputs:maker.outputs.map(o=>({name:o.name,type:o.type,label:o.label})),
             buttons:maker.widgets.filter(w=>w.sceneRole).map(w=>w.sceneRole),
             history:window.__sceneSeedRuntimeTest.tracker().undoQueue.length,
@@ -54,6 +57,8 @@ export async function verifyMakeSwitch(page, screenshotDirectory) {
     assert.equal(before.inputs,0);assert.deepEqual(before.outputs,[{name:'switches',type:'SCENE_SWITCHES',label:'スイッチ一式'}]);
     assert.deepEqual(before.buttons,['make_switch_settings']);
     assert.equal(before.total,3);assert.equal(before.actual,3);assert.equal(before.displayed,3);
+    assert.equal(before.ids,'["","","choice"]');assert.equal(before.serializedIDs,before.ids);
+    assert.equal(await page.evaluate(id=>window.app.graph.getNodeById(id).clone().widgets.find(w=>w.name==='switch_ids_json').value,ids.maker),before.ids,'cloning preserves source IDs without assigning new ones');
     await open();assert.equal(await modal.locator('[data-scene-switch-name]').count(),10);
     assert.equal(await modal.getByRole('switch').count(),10);
     assert.equal(await modal.locator('input[type="checkbox"]').count(),0);
@@ -65,6 +70,7 @@ export async function verifyMakeSwitch(page, screenshotDirectory) {
     const renamed=await snapshot();
     assert.equal(JSON.parse(renamed.names)[2],'背景セット','name persists before closing');
     assert.equal(renamed.values,before.values,'editing a name leaves the Boolean JSON unchanged');
+    assert.equal(renamed.ids,before.ids,'editing a name preserves the inheritance IDs');
     await toggle.click();
     await checkToggle(true);
     const changed=await snapshot();
@@ -80,10 +86,13 @@ export async function verifyMakeSwitch(page, screenshotDirectory) {
     const redone=await snapshot();assert.equal(redone.names,changed.names);assert.equal(redone.values,changed.values);assert.equal(redone.total,7);
     await page.evaluate(id=>window.app.graph.getNodeById(id).widgets.find(w=>w.sceneRole==='preset_switch_settings').callback(),ids.ref);
     const mapping=page.locator('[data-scene-preset-switch-modal="settings"]');
-    assert.match(await mapping.locator('[data-scene-switch-index="1"] option[value="3"]').textContent(),/背景セット/,'source names pass through native Reroute');
+    assert.match(await mapping.locator('[data-scene-switch-index="1"]').locator('..').textContent(),/ID: choice/,'the destination ID remains explicit through the native Reroute');
+    assert.deepEqual(await mapping.locator('[data-scene-switch-index="1"] option').allTextContents(),['IDで引き継ぐ','ON','OFF']);
+    assert.equal(await mapping.locator('[data-scene-switch-index="1"]').inputValue(),'null');
     await mapping.getByRole('button',{name:'閉じる',exact:true}).click();
     await page.evaluate(async()=>{const app=window.app;await app.loadGraphData(app.graph.serialize(),true,true);});
     const loaded=await snapshot();assert.equal(loaded.names,changed.names);assert.equal(loaded.values,changed.values);assert.equal(loaded.total,7);assert.equal(loaded.actual,7);
+    assert.equal(loaded.ids,changed.ids);assert.equal(loaded.serializedIDs,changed.ids,'native reload preserves both the ID widget and named serialization');
     await open();assert.equal(await modal.locator('[data-scene-switch-name="3"]').inputValue(),'背景セット');
     await checkToggle(true);
     let keyboardHistory=(await snapshot()).history;

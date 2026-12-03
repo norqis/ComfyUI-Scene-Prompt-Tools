@@ -178,9 +178,11 @@ export function injectStyle() {
             border-color: #4d9b63;
             color: #effff3;
         }
+        .pc-popup[data-scene-preset-switch-modal] { min-width: min(420px, calc(100vw - 24px)); }
         .pc-switch-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 12px; padding: 6px 2px; }
-        .pc-switch-name { display: grid; grid-template-columns: 22px minmax(0, 1fr); align-items: center; gap: 8px; min-width: 0; }
-        .pc-switch-name > span { color: #a7afbd; text-align: center; font-variant-numeric: tabular-nums; }
+        .pc-switch-identity { display: grid; gap: 6px; min-width: 0; }
+        .pc-switch-identity label { display: grid; grid-template-columns: 72px minmax(0, 1fr); align-items: center; gap: 8px; min-width: 0; }
+        .pc-switch-identity input { width: 100%; box-sizing: border-box; min-width: 0; }
         .pc-button.pc-switch-toggle { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 34px; padding: 6px 10px; border: 0; background: transparent; color: #b8c0cc; }
         .pc-switch-toggle:focus-visible { outline: none; }
         .pc-switch-toggle:focus-visible .pc-switch-track { outline: 2px solid #9dbfff; outline-offset: 2px; }

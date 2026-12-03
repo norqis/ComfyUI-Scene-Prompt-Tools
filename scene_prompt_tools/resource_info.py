@@ -20,7 +20,7 @@ from .presets import (
     prepare_preset_occurrences,
     matrix_row_references,
 )
-from .switches import safe_control, resolve_switches
+from .switches import safe_control, resolve_switches, preset_switch_ids
 
 
 _MODEL_HASH_CACHE = {}
@@ -185,7 +185,7 @@ def connected_resources(api_graph, expand_node_id, user_id="default"):
                 output_link = validation["output_link"]
                 try:
                     incoming = safe_control(resource_nodes, inputs["switches"], bindings) if "switches" in inputs else None
-                    vector = resolve_switches(incoming, inputs.get("switch_settings_json", "[]"))
+                    vector = resolve_switches(incoming, inputs.get("switch_settings_json", "[]"), preset_switch_ids(preset_nodes))
                 except ValueError as exc:
                     raise ScenePresetError(str(exc)) from exc
                 child_bindings = {validation["input_id"]: vector}

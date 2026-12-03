@@ -1,5 +1,7 @@
 # Preset switches v0.11.0
 
+ID-based inheritance in [switch-id-inheritance.md](switch-id-inheritance.md) supersedes the positional mapping contract in this historical v0.11 design.
+
 Status: implementation and local validation complete; final implementation `a8581a3` approved by gpt-5.6-sol medium. Production and GPU remain untouched; required CI must pass before release.
 
 ## Accepted scope

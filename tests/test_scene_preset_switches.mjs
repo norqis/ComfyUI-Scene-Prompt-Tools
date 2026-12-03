@@ -64,9 +64,11 @@ const plain = value => JSON.parse(JSON.stringify(value));
 const vector = (...on) => Array.from({ length: 10 }, (_, i) => on.includes(i + 1));
 const identity = Array.from({ length: 10 }, (_, i) => i + 1);
 assert.deepEqual(switches.sceneSwitchNames('["名前", "", "名前"]'), ["名前", "スイッチ2", "名前", ...Array.from({ length: 7 }, (_, i) => `スイッチ${i + 4}`)]);
-assert.deepEqual(switches.resolveSceneSwitchSettings(undefined, undefined), vector());
-assert.deepEqual(switches.resolveSceneSwitchSettings(vector(1, 3, 10), "[]"), vector(1, 3, 10));
-assert.deepEqual(switches.resolveSceneSwitchSettings(vector(1), JSON.stringify([2, 1, 1, true, false, 6, 7, 8, 9, 10])), vector(2, 3, 4));
+const ids = Array.from({length:10}, (_,i)=>`id${i+1}`);
+const bundle = values => ({values, by_id:Object.fromEntries(ids.map((id,i)=>[id,values[i]]))});
+assert.deepEqual(plain(switches.resolveSceneSwitchSettings(undefined, undefined)), {values:vector(),by_id:{}});
+assert.deepEqual(plain(switches.resolveSceneSwitchSettings(vector(1,3,10), "[]")), {values:vector(),by_id:{}});
+assert.deepEqual(plain(switches.resolveSceneSwitchSettings(bundle(vector(1)), JSON.stringify([2,1,1,true,false,6,7,8,9,10]), ids)), bundle(vector(1,4)));
 for (const bad of ["{}", "[0]", JSON.stringify(identity.map((n, i) => i === 3 ? "true" : n)), JSON.stringify([...identity, 1])])
     assert.throws(() => switches.sceneSwitchSettings(bad));
 assert.throws(() => switches.sceneSwitchValues([true]));
@@ -217,7 +219,7 @@ for (let slot = 1; slot <= 10; slot++) {
 }
 const ref = add(g, "ScenePresetReference", { preset_id: "unused", switch_settings_json: "[]" });
 connect(input, ref, "switches", 11, "SCENE_SWITCHES");
-assert.deepEqual(switches.sceneLiveReferenceSwitchValues(ref), vector(1, 3, 10));
+assert.deepEqual(plain(switches.sceneLiveReferenceSwitchValues(ref)), {values:vector(),by_id:{}});
 const left = add(g, "SceneMatrix", { matrix_json: matrix(2) }), right = add(g, "SceneMatrix", { matrix_json: matrix(3) });
 const queue = add(g, "ScenePrompterQueue", { order_mode: "alternate", alternate_block_size: 1 }); connect(left, queue, "scene_prompt1");
 const gate = add(g, "ComfySwitchNode", { switch: true }); connect(queue, gate, "on_true"); connect(right, gate, "on_false"); connect(bool, gate, "switch", 0, "BOOLEAN");
@@ -312,7 +314,7 @@ ctx.sceneDownstreamRefreshSources.clear();
 
 function preset(output) { return { metadata: { preset_id: "fixture" }, api_graph: { output } }; }
 const leaf = preset({
-    1: { class_type: "ScenePresetInput", inputs: { switch_names_json: '["first", "second", "third"]' } },
+    1: { class_type: "ScenePresetInput", inputs: { switch_names_json: '["first", "second", "third"]', switch_ids_json: '["","","choice"]' } },
     2: { class_type: "ScenePromptCounter", inputs: { count: 2 } },
     3: { class_type: "ScenePromptCounter", inputs: { count: 5 } },
     4: { class_type: "ComfySwitchNode", inputs: { switch: ["1", 3], on_true: ["2", 0], on_false: ["3", 0] } },
@@ -337,17 +339,17 @@ for (const values of [vector(), vector(3)]) {
     assert.deepEqual(plain(ctx.scenePresetStats("leaf", null, new Set(), fullLeaf, values)), plain(ctx.scenePresetStats("leaf", null, new Set(), leaf, values)));
 }
 const presetCount = (id, values) => ctx.sceneScheduleForPreset(id, null, new Set(), null, id, values).stats.total;
-assert.equal(presetCount("outer", vector(3)), 2, "three levels retain 1→3 and 3→1 mappings through slot11");
+assert.equal(presetCount("outer", {values:vector(3),by_id:{choice:true}}), 2, "three levels retain named choice through ID-less intermediate Presets");
 assert.equal(presetCount("outer", vector()), 5);
-assert.equal(ctx.scenePresetStats("outer", null, new Set(), null, vector(3)).total, 2, "optimized stats agree with schedule");
+assert.equal(ctx.scenePresetStats("outer", null, new Set(), null, {values:vector(3),by_id:{choice:true}}).total, 2, "optimized stats agree with schedule");
 const original = JSON.stringify([...ctx.scenePresetDisplayGraphs]);
-for (let i = 0; i < 100; i++) assert.equal(presetCount("outer", vector(i % 2 ? 3 : 1)), i % 2 ? 2 : 5);
+for (let i = 0; i < 100; i++) assert.equal(presetCount("outer", {values:vector(i % 2 ? 3 : 1),by_id:{choice:!!(i%2)}}), i % 2 ? 2 : 5);
 assert.equal(JSON.stringify([...ctx.scenePresetDisplayGraphs]), original, "occurrence values do not mutate shared definitions");
 delete middle.api_graph.output[2].inputs.switches;
-assert.equal(presetCount("outer", vector(3)), 5, "containment never implicitly forwards the parent vector");
+assert.equal(presetCount("outer", {values:vector(3),by_id:{choice:true}}), 5, "containment never implicitly forwards the parent vector");
 middle.api_graph.output[2].inputs.switches = ["1", 11];
 leaf.api_graph.output[1].inputs.switch_values = { values: vector() };
-assert.equal(presetCount("outer", vector(3)), 2, "a fresh Reference overrides an expanded replay binding");
+assert.equal(presetCount("outer", {values:vector(3),by_id:{choice:true}}), 2, "a fresh Reference overrides an expanded replay binding");
 delete leaf.api_graph.output[1].inputs.switch_values;
 const siblings = preset({
     1: { class_type: "ScenePresetReference", inputs: { preset_id: "leaf", switch_settings_json: JSON.stringify([false, false, true, false, false, false, false, false, false, false]) } },
@@ -426,7 +428,7 @@ console.log("Preset switch values, selected live lineage/counts, full/compact ne
 {
     const live = graph(); ctx.app.graph = live;
     ctx.scenePresetDisplayGraphs.set("maker_leaf",structuredClone(fullLeaf));
-    const maker = add(live, "ScenePromptMakeSwitch", {switch_names_json:'["背景"]',switch_values_json:"[]"});
+    const maker = add(live, "ScenePromptMakeSwitch", {switch_names_json:'["背景"]',switch_values_json:"[]",switch_ids_json:JSON.stringify(['','','choice'])});
     maker.outputs = [{name:"switches",type:"SCENE_SWITCHES",links:[]}];
     const ref = add(live, "ScenePresetReference", {preset_id:"maker_leaf",switch_settings_json:"[]"});
     connect(maker,ref,"switches",0,"SCENE_SWITCHES");
@@ -435,11 +437,11 @@ console.log("Preset switch values, selected live lineage/counts, full/compact ne
     set(maker,"switch_values_json",JSON.stringify(vector(3)));
     assert.notEqual(ctx.scenePromptSourceCacheKey(ref),beforeKey);
     assert.equal(ctx.scenePromptStats(ref).total,2,"changing Maker refreshes a cached Reference plan");
-    assert.deepEqual(switches.sceneLiveReferenceSwitchValues(ref),vector(3));
+    assert.deepEqual(plain(switches.sceneLiveReferenceSwitchValues(ref,fullLeaf)),{values:vector(3),by_id:{choice:true}});
     assert.equal(maker.outputs.length,1);
     const nested = preset({
         1:{class_type:"ScenePresetInput",inputs:{}},
-        2:{class_type:"ScenePromptMakeSwitch",inputs:{switch_names_json:'["背景"]',switch_values_json:JSON.stringify(vector(3))}},
+        2:{class_type:"ScenePromptMakeSwitch",inputs:{switch_names_json:'["背景"]',switch_values_json:JSON.stringify(vector(3)),switch_ids_json:JSON.stringify(['','','choice'])}},
         3:{class_type:"ScenePresetReference",inputs:{preset_id:"maker_leaf",switches:["2",0]}},
         4:{class_type:"ScenePresetOutput",inputs:{scene_prompt:["3",0]}},
     });
@@ -449,9 +451,74 @@ console.log("Preset switch values, selected live lineage/counts, full/compact ne
     nested.workflow={nodes:[],links:[]};
     const facade=createPresetGraph(nested,{});
     assert.equal(facade.getNodeById(2).outputs[0].type,"SCENE_SWITCHES");
-    assert.deepEqual(switches.sceneLiveReferenceSwitchValues(facade.getNodeById(3)),vector(3));
+    assert.deepEqual(plain(switches.sceneLiveReferenceSwitchValues(facade.getNodeById(3),fullLeaf)),{values:vector(3),by_id:{choice:true}});
     facade.dispose();
     for(const bad of ['{','{}','[true]',JSON.stringify(Array(10).fill(1)),JSON.stringify(Array(11).fill(false))])
         assert.throws(()=>switches.sceneMakeSwitchValues(bad));
+}
+
+{
+    const by_id=JSON.parse('{"__proto__":false,"constructor":true,"衣装":false}');
+    const carried={values:vector(2),by_id};
+    const resolution=switches.resolveSceneSwitchSettings(carried,"[]",['constructor','','','','','','','__proto__','衣装']);
+    assert.equal(Object.getPrototypeOf(resolution.by_id),null);
+    assert.deepEqual(resolution.values,vector(1));
+    assert.equal(Object.hasOwn(resolution.by_id,'__proto__'),true);
+    const intermediate=switches.resolveSceneSwitchSettings(carried,'[]',['missing']);
+    assert.equal(Object.hasOwn(intermediate.by_id,'missing'),false,'unmatched defaults are not published');
+    assert.deepEqual(switches.resolveSceneSwitchSettings(intermediate,'[]',['衣装','constructor']).values,vector(2));
+    assert.deepEqual(plain(switches.resolveSceneSwitchSettings(vector(2),JSON.stringify(identity),ids)),{values:vector(),by_id:{}},'old vector and numeric settings never inherit by position');
+    assert.deepEqual(switches.sceneSwitchIds('[" X ","x","日本語"]').slice(0,3),['X','x','日本語']);
+    assert.throws(()=>switches.sceneSwitchIds('["x"," x "]'),/重複/u);
+    assert.throws(()=>switches.sceneSwitchBundle({}));
+    const forced=switches.resolveSceneSwitchSettings(carried,JSON.stringify([false,...Array(9).fill(null)]),['constructor']);
+    assert.equal(forced.by_id.constructor,false);assert.equal(carried.by_id.constructor,true);
+}
+{
+    const live=graph();ctx.app.graph=live;
+    const destination=preset({
+        1:{class_type:'ScenePresetInput',inputs:{switch_ids_json:JSON.stringify([...Array(7).fill(''),'choice'])}},
+        2:{class_type:'ScenePromptCounter',inputs:{count:2}},3:{class_type:'ScenePromptCounter',inputs:{count:5}},
+        4:{class_type:'ComfySwitchNode',inputs:{switch:['1',8],on_true:['2',0],on_false:['3',0]}},
+        5:{class_type:'ScenePresetOutput',inputs:{scene_prompt:['4',0]}},
+    });
+    ctx.scenePresetDisplayGraphs.set('id-destination',destination);
+    const maker=add(live,'ScenePromptMakeSwitch',{switch_ids_json:'["","choice"]',switch_values_json:JSON.stringify(vector(2)),switch_names_json:'[]'});
+    maker.outputs=[{name:'switches',type:'SCENE_SWITCHES',links:[]}];
+    const reference=add(live,'ScenePresetReference',{preset_id:'id-destination',switch_settings_json:'[]'});
+    connect(maker,reference,'switches',0,'SCENE_SWITCHES');
+    assert.equal(ctx.scenePromptStats(reference).total,2,'slot2 is inherited at destination slot8 by ID');
+    const sourceKey=ctx.scenePromptSourceCacheKey(reference);
+    set(maker,'switch_ids_json','["","other"]');
+    assert.notEqual(ctx.scenePromptSourceCacheKey(reference),sourceKey);
+    assert.equal(ctx.scenePromptStats(reference).total,5,'ID-only source edits invalidate counts');
+    destination.api_graph.output[1].inputs.switch_ids_json=JSON.stringify([...Array(7).fill(''),'other']);
+    assert.equal(ctx.scenePromptStats(reference).total,2,'ID-only destination edits invalidate counts');
+    destination.api_graph.output[1].inputs.switch_ids_json='["other","other"]';
+    assert.doesNotThrow(()=>ctx.scenePromptLineageKey(reference),'editing duplicate target IDs does not crash lineage calculation');
+    assert.match(ctx.scenePromptStats(reference).error,/重複/u);
+    destination.api_graph.output[1].inputs.switch_ids_json=JSON.stringify([...Array(7).fill(''),'other']);
+    assert.equal(ctx.scenePromptStats(reference).total,2);
+    set(maker,'switch_names_json','["renamed"]');assert.equal(ctx.scenePromptStats(reference).total,2);
+    const bound=add(live,'ScenePresetInput',{switch_names_json:'[]',switch_ids_json:'["unrelated"]'});
+    bound.properties.scene_switch_values={values:vector(),by_id:{other:true}};
+    connect(bound,reference,'switches',11,'SCENE_SWITCHES');
+    assert.equal(ctx.scenePromptStats(reference).total,2,'Input passes the named map without rebinding its own IDs');
+    const captured={output:{[bound.id]:{class_type:'ScenePresetInput',inputs:{}}}};
+    ctx.applyScenePresetSwitchBindings(captured,live);
+    const warm=ctx.scenePromptStats(reference),originalJSON=ctx.JSON;
+    let serializations=0;ctx.JSON={parse:JSON.parse,stringify(value){serializations++;return JSON.stringify(value);}};
+    for(let draw=0;draw<100;draw++)assert.strictEqual(ctx.scenePromptStats(reference),warm);
+    ctx.JSON=originalJSON;assert.equal(serializations,0,'named bundle warm draws retain the flat signature fast path');
+    bound.properties.scene_switch_values.by_id.other=false;
+    assert.equal(ctx.scenePromptStats(reference).total,5,'an in-place named value edit changes the live plan');
+    assert.equal(captured.output[bound.id].inputs.switch_values.by_id.other,true,'captured named maps are independent of live edits');
+    ctx.preparePresetReference=preparePresetReference;ctx.sceneMatrixPreparedPresets=new WeakMap();
+    const rows=add(live,'SceneMatrix',{matrix_json:JSON.stringify({version:1,sets:[
+        {...createMatrixLine('auto'),row_kind:'preset',preset_id:'id-destination'},
+        {...createMatrixLine('forced'),row_kind:'preset',preset_id:'id-destination',switch_settings_json:JSON.stringify([...Array(7).fill(null),true,null,null])},
+    ]})});
+    connect(bound,rows,'switches',11,'SCENE_SWITCHES');
+    assert.equal(ctx.sceneScheduleForNode(rows).stats.total,7,'Matrix resolves each row against its destination IDs independently');
 }
 console.log("Selected Switch lineage retains linear node/edge storage independently of 100 million generated rows", JSON.stringify(measurements));

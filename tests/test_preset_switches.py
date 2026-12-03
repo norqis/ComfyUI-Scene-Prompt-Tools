@@ -11,6 +11,13 @@ from test_scene_presets import load_presets_module, basic_nodes
 from test_preset_metadata import workflow_node, outer_workflow
 
 
+TEST_IDS = [f"id{index}" for index in range(1, 11)]
+
+
+def bundle(values, ids=TEST_IDS):
+    return {"values": list(values), "by_id": {name: values[index] for index, name in enumerate(ids) if name}}
+
+
 def node(kind, **inputs):
     return {"class_type": kind, "inputs": inputs}
 
@@ -18,6 +25,7 @@ def node(kind, **inputs):
 def switched_nodes(control=None):
     nodes = basic_nodes("false branch")
     nodes["1"]["inputs"]["switch_names_json"] = '["選択"]'
+    nodes["1"]["inputs"]["switch_ids_json"] = json.dumps(TEST_IDS)
     nodes["4"] = copy.deepcopy(nodes["2"])
     nodes["4"]["inputs"]["positive_base"] = "true branch"
     nodes["5"] = node("ScenePromptCounter", scene_prompt=["2", 0], count=3)
@@ -47,7 +55,7 @@ class PresetSwitchTests(unittest.TestCase):
             template = workflow_node(node_id, value["class_type"], [0, 0], inputs,
                                      outputs=12 if value["class_type"] == "ScenePresetInput" else 1)
             if value["class_type"] == "ScenePresetInput":
-                template["widgets_values"] = [value["inputs"].get("switch_names_json", "[]")]
+                template["widgets_values"] = [value["inputs"].get("switch_names_json", "[]"), value["inputs"].get("switch_ids_json", "[]")]
             for slot, name in enumerate(inputs):
                 source, source_slot = value["inputs"][name]
                 links.append([len(links) + 1, int(source), source_slot, int(node_id), slot,
@@ -59,18 +67,19 @@ class PresetSwitchTests(unittest.TestCase):
     def evaluate(self, preset, vector=None, resolved=None, memo=None):
         return self.module._evaluate_preset_scene(preset, resolved or {}, None, switches=vector, preset_value_memo=memo)
 
-    def test_fixed_ports_strict_vectors_names_and_simultaneous_mapping(self):
+    def test_fixed_ports_strict_vectors_names_and_id_resolution(self):
         result = self.module.ScenePresetInput().build()
         self.assertEqual(len(result), 12)
         self.assertEqual(result[1:11], (False,) * 10)
-        self.assertEqual(result[11], (False,) * 10)
+        self.assertEqual(result[11], bundle([False] * 10, []))
         self.assertEqual(self.module.ScenePresetInput.RETURN_NAMES[1:11], tuple(f"switch_{n}" for n in range(1, 11)))
         vector = tuple(n % 2 == 0 for n in range(10))
         settings = [2, 1, 1, True, False, 10, 9, 8, 7, 6]
-        self.assertEqual(self.switches.resolve_switches(vector, json.dumps(settings)),
-                         (vector[1], vector[0], vector[0], True, False, vector[9], vector[8], vector[7], vector[6], vector[5]))
-        self.assertEqual(self.switches.resolve_switches(vector), vector)
-        self.assertEqual(self.switches.resolve_switches(), (False,) * 10)
+        resolved = self.switches.resolve_switches(bundle(vector), json.dumps(settings), TEST_IDS)
+        self.assertEqual(resolved["values"], [vector[0], vector[1], vector[2], True, False, *vector[5:]])
+        self.assertEqual(self.switches.resolve_switches(vector)["values"], [False] * 10)
+        self.assertEqual(self.switches.resolve_switches()["values"], [False] * 10)
+        self.assertEqual(self.switches.switch_settings(json.dumps(settings)), (None, None, None, True, False, None, None, None, None, None))
         self.assertEqual(self.switches.switch_names('["日本語","","日本語"]')[:4], ("日本語", "スイッチ2", "日本語", "スイッチ4"))
         for invalid in ([True] * 9, [1] * 10, "false", [False] * 11):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
@@ -79,17 +88,109 @@ class PresetSwitchTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 self.switches.switch_settings(json.dumps(invalid))
 
+    def test_ids_reorder_false_unknown_transit_and_manual_values(self):
+        incoming = {"values": [True] * 10, "by_id": {"衣装": False, "background": True, "__proto__": True}}
+        ids = ["background", "", "", "", "", "", "", "衣装", "", ""]
+        reordered = self.switches.resolve_switches(incoming, "[]", ids)
+        self.assertEqual(reordered["values"], [True] + [False] * 9)
+        self.assertEqual(reordered["by_id"], incoming["by_id"])
+        transit = self.switches.resolve_switches(incoming, "[]", ["unknown"])
+        self.assertEqual(transit["values"], [False] * 10)
+        self.assertNotIn("unknown", transit["by_id"])
+        self.assertEqual(self.switches.resolve_switches(transit, "[]", ["衣装", "__proto__"])["values"][:2], [False, True])
+        manual = self.switches.resolve_switches(incoming, json.dumps([True, False] + [None] * 8), ["衣装", ""])
+        self.assertTrue(manual["by_id"]["衣装"])
+        self.assertEqual(manual["values"][:2], [True, False])
+        self.assertFalse(incoming["by_id"]["衣装"], "resolution never mutates the source bundle")
+        for legacy in ([True] * 10, {"values": [True] * 10}):
+            self.assertEqual(self.switches.resolve_switches(legacy, json.dumps(list(range(1, 11))), TEST_IDS), bundle([False] * 10, []))
+        self.assertEqual(self.switches.resolve_switches(incoming)["values"], [False] * 10, "blank destination IDs never fall back to positions")
+        passthrough = self.module.ScenePresetInput().build(switch_values=incoming, switch_ids_json='["different"]')
+        self.assertEqual(passthrough[1:11], (True,) * 10)
+        self.assertEqual(passthrough[11], incoming, "Preset Input must not resolve its own IDs again")
+
+    def test_id_validation_trim_case_special_keys_and_duplicate_error(self):
+        self.assertEqual(self.switches.switch_ids('[" Japanese ","japanese","日本語"]')[:3], ("Japanese", "japanese", "日本語"))
+        for raw in ('["x"," x "]', '[1]', '{}'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                self.switches.switch_ids(raw)
+        with self.assertRaisesRegex(ValueError, "重複"):
+            self.module.ScenePresetInput().build(switch_ids_json='["x","x"]')
+        with self.assertRaisesRegex(ValueError, "重複"):
+            self.switches.ScenePromptMakeSwitch().build(switch_ids_json='["x","x"]')
+        for invalid in ({}, {"values": [False] * 10, "by_id": {"x": 1}}):
+            with self.assertRaises(ValueError):
+                self.switches.switch_binding(invalid)
+        result = self.switches.ScenePromptMakeSwitch().build(switch_values_json=json.dumps([False, True] + [False]*8), switch_ids_json='["__proto__","constructor"]')[0]
+        self.assertEqual(result["by_id"], {"__proto__": False, "constructor": True})
+        self.assertEqual(list(self.module.ScenePresetInput.INPUT_TYPES()["optional"]), ["switch_names_json", "switch_values", "switch_ids_json"])
+        self.assertEqual(list(self.switches.ScenePromptMakeSwitch.INPUT_TYPES()["optional"]), ["switch_names_json", "switch_values_json", "switch_ids_json"])
+
+    def test_unknown_id_survives_snapshot_png_and_target_slot_eight(self):
+        leaf_nodes = switched_nodes(["1", 8])
+        leaf_nodes["1"]["inputs"]["switch_ids_json"] = json.dumps([""] * 7 + ["choice"])
+        leaf = self.preset("leaf", leaf_nodes)
+        middle = self.preset("middle", {"1": node("ScenePresetInput"), "2": node("ScenePresetReference", preset_id="leaf", switches=["1",11]), "3": node("ScenePresetOutput", scene_prompt=["2",0])})
+        graph = {"10": node("ScenePromptMakeSwitch", switch_ids_json='["","choice"]', switch_values_json=json.dumps([False, True] + [False]*8)),
+                 "20": node("ScenePresetReference", preset_id="middle", switches=["10",0]), "30": node("ScenePrompterExpand", scene_prompt=["20",0])}
+        with mock.patch.object(self.module, "prepare_preset_occurrences", return_value={"20": middle, "20/2": leaf}):
+            snapshot = self.module.snapshot_presets_for_run("named", {"output":graph}, "30")
+        self.assertEqual(snapshot["total_images"], 7)
+        frozen = self.module.snapshot_presets_for_metadata("named")["__switch_values__"]
+        self.assertEqual(frozen["20"], {"values":[False]*10,"by_id":{"choice":True}})
+        self.assertTrue(frozen["20/2"]["values"][7])
+        expanded, workflow, aliases = self.metadata.expand_preset_references(graph, outer_workflow(graph), {"middle":middle,"leaf":leaf,"__switch_values__":frozen})
+        bindings = [item["inputs"]["switch_values"] for item in expanded.values() if item["class_type"]=="ScenePresetInput"]
+        self.assertTrue(all(item["by_id"]=={"choice":True} for item in bindings))
+        self.assertEqual({json.dumps(item["properties"]["scene_switch_values"],sort_keys=True) for item in workflow["nodes"] if item["type"]=="ScenePresetInput"}, {json.dumps(item,sort_keys=True) for item in bindings})
+        graph["10"]["inputs"]["switch_values_json"]="[]"
+        self.assertEqual(self.module.expand_preset_reference("middle",run_handle="named",source_node_id="20")["stats"]["total_images"],7)
+        self.module.release_scene_preset_snapshot("named")
+
+    def test_matrix_rows_resolve_destination_ids_and_resources_use_the_same_bundle(self):
+        child_nodes = switched_nodes(["1", 8])
+        child_nodes["1"]["inputs"]["switch_ids_json"] = json.dumps([""] * 7 + ["choice"])
+        child = self.preset("choice", child_nodes)
+        rows = {"version":1,"sets":[{"row_id":"auto","name":"auto","path_label":"auto","row_kind":"preset","preset_id":"choice"},
+                {"row_id":"forced","name":"forced","path_label":"forced","row_kind":"preset","preset_id":"choice","switch_settings_json":json.dumps([None]*7+[True,None,None])}]}
+        nodes = {"maker":node("ScenePromptMakeSwitch", switch_ids_json='["","choice"]',switch_values_json='[]'),
+                 "matrix":node("SceneMatrix",matrix_json=json.dumps(rows),switches=["maker",0])}
+        with mock.patch.object(self.module,"prepare_preset_occurrences",return_value={"matrix/rows/auto":child,"matrix/rows/forced":child}):
+            result=self.module.matrix_preset_plan(json.dumps(rows),None,"","matrix","",switches={"values":[False]*10,"by_id":{"choice":False}})
+        self.assertEqual(result["stats"]["total_batches"],10,"automatic false and row-local ON remain independent")
+        resource_child=self.preset("resources",{
+            "1":node("ScenePresetInput",switch_ids_json=json.dumps([""]*7+["choice"])),
+            "2":node("SceneApplyLora",scene_prompt=["1",0],lora_name="off.safetensors"),
+            "3":node("SceneApplyLora",scene_prompt=["1",0],lora_name="on.safetensors"),
+            "4":node("ComfySwitchNode",switch=["1",8],on_false=["2",0],on_true=["3",0]),
+            "5":node("ScenePresetOutput",scene_prompt=["4",0])})
+        graph={"maker":node("ScenePromptMakeSwitch",switch_ids_json='["","choice"]',switch_values_json=json.dumps([False,True]+[False]*8)),
+               "ref":node("ScenePresetReference",preset_id="resources",switches=["maker",0]),
+               "expand":node("ScenePrompterExpand",scene_prompt=["ref",0])}
+        with mock.patch.object(self.info,"prepare_preset_occurrences",return_value={"ref":resource_child}), mock.patch.object(self.module.SceneApplyLora,"apply_lora",side_effect=AssertionError("resource scan loaded a LoRA")):
+            self.assertEqual([item["name"] for item in self.info.connected_resources({"output":graph},"expand")["loras"]],["on.safetensors"])
+
+    def test_named_map_and_target_ids_participate_in_memo_identity(self):
+        preset = self.preset("choice", switched_nodes())
+        memo = {}
+        first = self.evaluate(preset, {"values":[False]*10,"by_id":{"deeper":False}}, memo=memo)
+        second = self.evaluate(preset, {"values":[False]*10,"by_id":{"deeper":True}}, memo=memo)
+        self.assertIsNot(first, second)
+        preset["api_graph"]["output"]["1"]["inputs"]["switch_ids_json"]='["changed"]'
+        third = self.evaluate(preset, {"values":[False]*10,"by_id":{"deeper":True}}, memo=memo)
+        self.assertIsNot(second, third)
+
     def test_make_switch_single_bundle_and_safe_control(self):
         cls = self.switches.ScenePromptMakeSwitch
         self.assertEqual(cls.RETURN_TYPES, (self.switches.SCENE_SWITCHES_TYPE,))
         self.assertEqual(cls.RETURN_NAMES, ("switches",))
-        self.assertEqual(cls().build(), ((False,) * 10,))
+        self.assertEqual(cls().build(), (bundle([False] * 10, []),))
         vector = [index in (0, 2, 9) for index in range(10)]
-        inputs = dict(switch_names_json='["背景", "人物"]', switch_values_json=json.dumps(vector))
-        self.assertEqual(cls().build(**inputs), (tuple(vector),))
+        inputs = dict(switch_names_json='["背景", "人物"]', switch_values_json=json.dumps(vector), switch_ids_json=json.dumps(TEST_IDS))
+        self.assertEqual(cls().build(**inputs), (bundle(vector),))
         nodes = {"10": node("ScenePromptMakeSwitch", **inputs)}
-        self.assertEqual(self.switches.safe_control(nodes, ["10", 0]), tuple(vector))
-        self.assertEqual(self.module._scene_node_value(nodes, "10", {}, set()), tuple(vector))
+        self.assertEqual(self.switches.safe_control(nodes, ["10", 0]), bundle(vector))
+        self.assertEqual(self.module._scene_node_value(nodes, "10", {}, set()), bundle(vector))
         for invalid in ("{", "{}", "[true]", json.dumps([False] * 11), json.dumps([1] * 10)):
             nodes["10"]["inputs"]["switch_values_json"] = invalid
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
@@ -102,13 +203,13 @@ class PresetSwitchTests(unittest.TestCase):
         for enabled, total in ((False, 3), (True, 7)):
             values = json.dumps([enabled] + [False] * 9)
             nodes = basic_nodes()
-            nodes["8"] = node("ScenePromptMakeSwitch", switch_names_json='["背景"]', switch_values_json=values)
+            nodes["8"] = node("ScenePromptMakeSwitch", switch_names_json='["背景"]', switch_values_json=values, switch_ids_json=json.dumps(TEST_IDS))
             nodes["9"] = node("ScenePresetReference", preset_id="choice", scene_prompt=["2", 0], switches=["8", 0])
             nodes["3"]["inputs"]["scene_prompt"] = ["9", 0]
             parent = self.preset("parent", nodes)
             visual = next(item for item in parent["workflow"]["nodes"] if item["id"] == 8)
             visual["outputs"][0].update(name="switches", type="SCENE_SWITCHES")
-            visual["widgets_values"] = ['["背景"]', values]
+            visual["widgets_values"] = ['["背景"]', values, json.dumps(TEST_IDS)]
             self.module.save_preset({"preset_id": "parent", "output_node_id": "3",
                                     "api_graph": parent["api_graph"], "workflow": parent["workflow"]})
             loaded = self.module.load_preset("parent")
@@ -124,7 +225,7 @@ class PresetSwitchTests(unittest.TestCase):
     def test_make_switch_reference_mapping_and_run_snapshot(self):
         choice = self.preset("choice", switched_nodes())
         vector = [False, False, True] + [False] * 7
-        nodes = {"10": node("ScenePromptMakeSwitch", switch_values_json=json.dumps(vector)),
+        nodes = {"10": node("ScenePromptMakeSwitch", switch_values_json=json.dumps(vector), switch_ids_json=json.dumps(["other-a", "other-b", "id1"])),
                  "20": node("ScenePresetReference", preset_id="choice", switches=["10", 0],
                             switch_settings_json=json.dumps([3] + [False] * 9)),
                  "21": node("ScenePrompterExpand", scene_prompt=["20", 0])}
@@ -198,13 +299,13 @@ class PresetSwitchTests(unittest.TestCase):
                         "3": node("ScenePresetOutput", scene_prompt=["5", 0])}
         parent = self.preset("parent", parent_nodes)
         resolved = {"child": child, "middle": middle, "__switch_values__": {}}
-        self.assertEqual(self.evaluate(parent, (True,) * 10, resolved)["stats"]["total_images"], 10)
-        self.assertEqual(resolved["__switch_values__"]["2/2"], (True,) * 10)
-        self.assertEqual(resolved["__switch_values__"]["4"], (False,) * 10)
+        self.assertEqual(self.evaluate(parent, bundle([True] * 10), resolved)["stats"]["total_images"], 10)
+        self.assertEqual(resolved["__switch_values__"]["2/2"], bundle([True] * 10))
+        self.assertEqual(resolved["__switch_values__"]["4"], bundle([False] * 10, []))
 
     def test_two_references_same_preset_map_independently_and_compact_keeps_only_controls(self):
         choice = self.preset("choice", switched_nodes())
-        nodes = {"1": node("ScenePresetInput", switch_values={"values": [True] * 10}),
+        nodes = {"1": node("ScenePresetInput", switch_values=bundle([True] * 10)),
                  "2": node("ScenePresetReference", preset_id="choice", switches=["1", 11]),
                  "4": node("ScenePresetReference", preset_id="choice", switches=["1", 11], switch_settings_json=json.dumps([False] * 10)),
                  "5": node("ScenePrompterQueue", scene_prompt1=["2", 0], scene_prompt2=["4", 0])}
@@ -219,7 +320,7 @@ class PresetSwitchTests(unittest.TestCase):
         choice = self.preset("choice", switched_nodes())
         with mock.patch.object(self.module, "prepare_preset_occurrences", return_value={"ref": choice}):
             upstream = self.module.ScenePromptCounter().count(count=2)[0]
-            expanded = self.module.expand_preset_reference("choice", upstream, source_node_id="ref", switches=[True] * 10)
+            expanded = self.module.expand_preset_reference("choice", upstream, source_node_id="ref", switches=bundle([True] * 10))
         self.assertEqual(expanded["stats"]["total_images"], 14)
         ids = expanded["rows"][0]["row"]["source_node_ids"]
         self.assertIn("ref/4", ids)
@@ -256,11 +357,11 @@ class PresetSwitchTests(unittest.TestCase):
         input_id = next(key for key, item in expanded.items() if item["class_type"] == "ScenePresetInput")
         standard = next(item for item in expanded.values() if item["class_type"] == "ComfySwitchNode")
         self.assertEqual(standard["inputs"]["switch"], [input_id, 1])
-        self.assertEqual(expanded[input_id]["inputs"]["switch_values"], {"values": [True] * 10})
+        self.assertEqual(expanded[input_id]["inputs"]["switch_values"], bundle([True] * 10))
         self.assertEqual(expanded[input_id]["inputs"]["switch_names_json"], '["選択"]')
         self.assertEqual(len([item for item in expanded.values() if item["class_type"] == "ScenePrompter"]), 3)
         copied_input = next(item for item in workflow["nodes"] if str(item["id"]) == input_id)
-        self.assertEqual(copied_input["properties"]["scene_switch_values"], [True] * 10)
+        self.assertEqual(copied_input["properties"]["scene_switch_values"], bundle([True] * 10))
         self.assertTrue(any(str(edge[1]) == input_id and edge[2] == 1 and edge[5] == "BOOLEAN" for edge in workflow["links"]))
 
     def test_png_keeps_input_boolean_wired_only_to_bypassed_switch(self):
@@ -339,7 +440,7 @@ class PresetSwitchTests(unittest.TestCase):
 
     def test_nested_png_bundle_ports_and_sibling_vectors_stay_separate(self):
         child = self.preset("child", switched_nodes())
-        parent_nodes = {"1": node("ScenePresetInput"),
+        parent_nodes = {"1": node("ScenePresetInput", switch_ids_json=json.dumps(TEST_IDS)),
                         "2": node("ScenePresetReference", preset_id="child", switches=["1", 11]),
                         "4": node("ScenePresetReference", preset_id="child", switches=["1", 11], switch_settings_json=json.dumps([False] * 10)),
                         "5": node("ScenePrompterQueue", scene_prompt1=["2", 0], scene_prompt2=["4", 0]),
@@ -386,7 +487,7 @@ class PresetSwitchTests(unittest.TestCase):
         for kind, mode in (("Reroute", 0), ("ComfySwitchNode", 4)):
             with self.subTest(kind=kind):
                 source = workflow_node("10", "ScenePresetInput", [0, 0], outputs=12)
-                source["properties"] = {"scene_switch_values": [True] * 10}
+                source["properties"] = {"scene_switch_values": bundle([True] * 10)}
                 reference = workflow_node("20", "ScenePresetReference", [200, 0], ("scene_prompt", "switches"))
                 reference["widgets_values"] = ["choice", "", "{}", "[]"]
                 relay = workflow_node("30", kind, [100, 0], ("bundle",))
@@ -396,7 +497,7 @@ class PresetSwitchTests(unittest.TestCase):
                             "links": [[1, 10, 11, 30, 0, "SCENE_SWITCHES"], [2, 30, 0, 20, 1, "SCENE_SWITCHES"]]}
                 _, expanded, aliases = self.metadata.expand_preset_references({"10": node("ScenePresetInput")}, workflow, {"choice": choice}, True)
                 copies = [item for item in expanded["nodes"] if item["type"] == "ScenePresetInput" and item["id"] != 10]
-                self.assertEqual(copies[0]["properties"]["scene_switch_values"], [True] * 10)
+                self.assertEqual(copies[0]["properties"]["scene_switch_values"], bundle([True] * 10))
                 self.assertFalse(any(item["type"] == "ScenePresetReference" for item in expanded["nodes"]))
 
     def test_selected_queue_png_keeps_only_selected_scene_image_and_model_branches(self):
@@ -457,14 +558,14 @@ class PresetSwitchTests(unittest.TestCase):
         self.assertNotIn("scene_switch_values", saved_input["properties"])
         self.assertEqual(saved_input["properties"]["kept"], "ordinary metadata")
         self.assertEqual(editor_nodes[input_id]["inputs"]["switch_names_json"], '["選択"]')
-        self.assertEqual(saved_input["widgets_values"], ['["選択"]'])
+        self.assertEqual(saved_input["widgets_values"], ['["選択"]', json.dumps(TEST_IDS)])
         self.module._validate_preset_runtime(editor_nodes)
         editor_plan = self.module._scene_node_value(editor_nodes, output_link[0], {}, set())
         reference_plan = self.evaluate(saved)
         self.assertEqual(editor_plan["stats"]["total_images"], 3)
         self.assertEqual(editor_plan["stats"], reference_plan["stats"])
-        self.assertEqual(expanded[input_id]["inputs"]["switch_values"], {"values": [True] * 10})
-        self.assertEqual(original_input["properties"]["scene_switch_values"], [True] * 10)
+        self.assertEqual(expanded[input_id]["inputs"]["switch_values"], bundle([True] * 10))
+        self.assertEqual(original_input["properties"]["scene_switch_values"], bundle([True] * 10))
 
     def test_saved_png_runtime_validation_uses_normalized_off_branch(self):
         nodes = switched_nodes()
