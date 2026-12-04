@@ -80,14 +80,30 @@ def _new_node_ids(prompt, workflow):
     return allocate
 
 
-def _replace_reference_links(prompt, reference_id, output_link):
-    for node in prompt.values():
-        inputs = node.get("inputs") if isinstance(node, dict) else None
-        if not isinstance(inputs, dict):
-            continue
-        for name, value in list(inputs.items()):
-            if _link(value) and str(value[0]) == reference_id:
-                inputs[name] = list(output_link)
+def _register_consumers(consumers, node_id, node):
+    inputs = node.get("inputs") if isinstance(node, dict) else None
+    if isinstance(inputs, dict):
+        for name, value in inputs.items():
+            if _link(value):
+                consumers.setdefault(str(value[0]), set()).add((node_id, name))
+
+
+def _unregister_consumers(consumers, node_id, node):
+    inputs = node.get("inputs") if isinstance(node, dict) else None
+    if isinstance(inputs, dict):
+        for name, value in inputs.items():
+            if _link(value):
+                origin = str(value[0])
+                bucket = consumers[origin]
+                bucket.remove((node_id, name))
+                if not bucket:
+                    del consumers[origin]
+
+
+def _replace_reference_links(prompt, reference_id, output_link, consumers):
+    for node_id, name in consumers.pop(reference_id, ()):
+        prompt[node_id]["inputs"][name] = list(output_link)
+        consumers.setdefault(str(output_link[0]), set()).add((node_id, name))
 
 
 def _workflow_template_index(nodes):
@@ -232,7 +248,7 @@ def _inline_reference(prompt, workflow, reference_id, preset, source_ids, state)
         raise ValueError(f"Preset参照ノード #{reference_id} がありません。")
     nodes = _nodes(preset)
     input_id, _output_id, output_link = _boundary_ids(nodes)
-    allocate = _new_node_ids(prompt, workflow)
+    allocate = state["allocate"]
     inputs = reference.get("inputs") if isinstance(reference.get("inputs"), dict) else {}
     filename_part = str(inputs.get("source_node_name") or reference.get("_meta", {}).get("title") or "Scene Preset Reference") if safe_control(prompt, inputs.get("filename_enabled", False)) else ""
     upstream = inputs.get("scene_prompt")
@@ -284,6 +300,8 @@ def _inline_reference(prompt, workflow, reference_id, preset, source_ids, state)
             remapped["source_node_id"] = f"{reference_source}/{original_id}"
         copied["inputs"] = remapped
         prompt[mapping[original_id]] = copied
+        _register_consumers(state["consumers"], mapping[original_id], copied)
+        state["pending"].append(mapping[original_id])
         source_ids[mapping[original_id]] = reference_source if original_id == _output_id else f"{reference_source}/{original_id}"
 
     output = [mapping[_output_id], 0]
@@ -316,7 +334,8 @@ def _inline_reference(prompt, workflow, reference_id, preset, source_ids, state)
     state["physical_links"].extend(edge for edge in _preset_internal_links(preset, mapping)
                                   if not (upstream is not None and input_id in mapping and str(edge[0]) == mapping[input_id] and edge[1] == 0))
     state["references"][reference_id]["scene_input_slot"] = next((index for index, slot in enumerate(workflow_reference.get("inputs", [])) if slot.get("name") == "scene_prompt"), None)
-    _replace_reference_links(prompt, reference_id, output)
+    _unregister_consumers(state["consumers"], reference_id, reference)
+    _replace_reference_links(prompt, reference_id, output, state["consumers"])
     prompt.pop(reference_id, None)
     return output
 
@@ -777,7 +796,7 @@ def _inline_matrix_presets(prompt, workflow, node_id, source_ids, state):
     original = next(node for node in workflow["nodes"] if str(node.get("id")) == node_id)
     source_id = source_ids.get(node_id, node_id)
     graph = matrix_execution_graph(node_id, node, source_id)
-    allocate = _new_node_ids(prompt, workflow)
+    allocate = state.get("allocate") or _new_node_ids(prompt, workflow)
     mapping = {key: node_id if key == node_id else allocate() for key in graph}
     by_id = {str(node["id"]): node for node in workflow["nodes"]}
     scene_slot = next((slot for slot, value in enumerate(original.get("inputs", [])) if value.get("name") == "scene_prompt"), None)
@@ -792,6 +811,9 @@ def _inline_matrix_presets(prompt, workflow, node_id, source_ids, state):
             retained.append(link)
     workflow["links"] = retained
     workflow["nodes"] = [value for value in workflow["nodes"] if str(value.get("id")) != node_id]
+    consumers = state.get("consumers")
+    if consumers is not None:
+        _unregister_consumers(consumers, node_id, node)
     for index, (key, value) in enumerate(graph.items()):
         new_id = mapping[key]
         copied = copy.deepcopy(value)
@@ -800,6 +822,10 @@ def _inline_matrix_presets(prompt, workflow, node_id, source_ids, state):
             if _link(raw) and str(raw[0]) in mapping:
                 inputs[name] = [mapping[str(raw[0])], raw[1]]
         prompt[new_id] = copied
+        if consumers is not None:
+            _register_consumers(consumers, new_id, copied)
+            if new_id != node_id:
+                state["pending"].append(new_id)
         source_ids[new_id] = str(inputs.get("source_node_id") or source_id)
         kind = copied["class_type"]
         if kind == PRESET_REFERENCE:
@@ -836,22 +862,20 @@ def expand_preset_references(prompt, workflow, preset_snapshots, expand_workflow
     expanded_prompt = copy.deepcopy(prompt)
     expanded_workflow = copy.deepcopy(workflow)
     source_ids = {str(node_id): str(node_id) for node_id in expanded_prompt}
+    consumers = {}
+    for node_id, node in expanded_prompt.items():
+        _register_consumers(consumers, node_id, node)
     state = {"inserted": set(), "references": {}, "physical_links": [], "display_only_references": set(),
-             "switch_values": preset_snapshots.get("__switch_values__", {})}
-    while True:
-        reference_id = None
-        lowered_matrix = False
-        for node_id, node in expanded_prompt.items():
-            if node.get("class_type") == PRESET_REFERENCE:
-                reference_id = str(node_id)
-                break
-            if _inline_matrix_presets(expanded_prompt, expanded_workflow, str(node_id), source_ids, state):
-                lowered_matrix = True
-                break
-        if lowered_matrix:
+             "switch_values": preset_snapshots.get("__switch_values__", {}),
+             "allocate": _new_node_ids(expanded_prompt, expanded_workflow),
+             "consumers": consumers, "pending": list(expanded_prompt)}
+    # New API nodes are appended in insertion order; workflow-only IDs stay out.
+    for node_id in state["pending"]:
+        node = expanded_prompt[node_id]
+        if node.get("class_type") != PRESET_REFERENCE:
+            _inline_matrix_presets(expanded_prompt, expanded_workflow, str(node_id), source_ids, state)
             continue
-        if reference_id is None:
-            break
+        reference_id = str(node_id)
         inputs = expanded_prompt[reference_id].get("inputs")
         preset_id = str(inputs.get("preset_id") or "").strip() if isinstance(inputs, dict) else ""
         preset = (preset_snapshots.get("__occurrences__", {}).get(source_ids.get(reference_id, reference_id))
