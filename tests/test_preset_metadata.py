@@ -7,6 +7,7 @@ import time
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from PIL import Image
 
@@ -209,6 +210,148 @@ class PresetMetadataTests(unittest.TestCase):
             {"run_handle": self.run_handle, "source_node_ids": sources},
             expand,
         )
+
+    def test_expansion_preserves_exact_graph_workflow_aliases_and_fanout(self):
+        prompt = {
+            "1": {"class_type": "ScenePresetReference", "inputs": {"preset_id": "one"}},
+            "2": {"class_type": "ScenePrompterMerge", "inputs": {
+                "scene_prompt1": ["1", 0], "scene_prompt2": ["1", 0]}},
+        }
+        workflow = outer_workflow(prompt)
+        snapshots = {"one": simple_preset("one")}
+        before = copy.deepcopy((prompt, workflow, snapshots))
+        expanded, visual, aliases = self.metadata_module.expand_preset_references(prompt, workflow, snapshots)
+        binding = {"values": [False] * 10, "by_id": {}}
+        expected = {
+            "2": {"class_type": "ScenePrompterMerge", "inputs": {
+                "scene_prompt1": ["5", 0], "scene_prompt2": ["5", 0]}},
+            "3": {"class_type": "ScenePresetInput", "inputs": {"switch_values": binding}},
+            "4": scene_prompt("inside", ["3", 0]),
+            "5": {"class_type": "ScenePromptCounter", "inputs": {"scene_prompt": ["4", 0],
+                "count": 1, "enable_downstream_count": True, "prompt_trace_kind": "whole", "source_node_name": ""}},
+        }
+        self.assertEqual(expanded, expected)
+        self.assertEqual(list(expanded), ["2", "3", "4", "5"])
+        merge = workflow_node("2", "ScenePrompterMerge", [150, 50], ("scene_prompt1", "scene_prompt2"))
+        seed = workflow_node("3", "ScenePresetInput", [0, 0])
+        seed["properties"]["scene_switch_values"] = copy.deepcopy(binding)
+        inside = workflow_node("4", "ScenePrompter", [40, 60], ("scene_prompt",))
+        counter = workflow_node("5", "ScenePromptCounter", [300, 60], ("scene_prompt",))
+        counter.update(title="Scene Preset Reference", widgets_values=[1, True],
+                       properties={"Node name for S&R": "ScenePromptCounter", "scene_prompt_trace_kind": "whole"})
+        for node, input_links, output_links in (
+                (merge, [1, 2], []), (seed, [], [3]), (inside, [3], [4]), (counter, [4], [1, 2])):
+            for socket, link in zip(node["inputs"], input_links):
+                socket["link"] = link
+            node["outputs"][0]["links"] = output_links
+        self.assertEqual(visual, {"nodes": [merge, seed, inside, counter], "links": [
+            [1, 5, 0, 2, 0, "SCENE_PROMPT"], [2, 5, 0, 2, 1, "SCENE_PROMPT"],
+            [3, 3, 0, 4, 0, "SCENE_PROMPT"], [4, 4, 0, 5, 0, "SCENE_PROMPT"]],
+            "groups": [], "last_node_id": 5, "last_link_id": 4})
+        self.assertEqual(list(aliases.items()), [("1", "1"), ("2", "2"), ("3", "1/10"), ("4", "1/11"), ("5", "1")])
+        self.assertEqual((prompt, workflow, snapshots), before)
+        self.assertIsNot(expanded["2"]["inputs"]["scene_prompt1"], expanded["2"]["inputs"]["scene_prompt2"])
+
+    def test_reference_rewiring_visits_only_registered_consumers(self):
+        class Unvisited(dict):
+            def __getitem__(self, key):
+                raise AssertionError("unrelated node was inspected during rewiring")
+
+            def get(self, key, default=None):
+                raise AssertionError("unrelated node was inspected during rewiring")
+
+        prompt = {"unrelated": Unvisited(), "8": {"inputs": {"a": ["2", 0], "b": ("2", 1)}},
+                  "9": {"inputs": {"a": ["other", 0]}}}
+        consumers = {"2": {("8", "a"), ("8", "b")}, "other": {("9", "a")}}
+        self.metadata_module._replace_reference_links(prompt, "2", ["20", 0], consumers)
+        self.assertEqual(prompt["8"], {"inputs": {"a": ["20", 0], "b": ["20", 0]}})
+        self.assertIsNot(prompt["8"]["inputs"]["a"], prompt["8"]["inputs"]["b"])
+        self.assertEqual(consumers, {"20": {("8", "a"), ("8", "b")}, "other": {("9", "a")}})
+
+    def test_deleted_reference_unregisters_upstream_before_later_reference_expands(self):
+        prompt = {
+            "1": {"class_type": "ScenePresetReference", "inputs": {"preset_id": "after", "scene_prompt": ["2", 0]}},
+            "2": {"class_type": "ScenePresetReference", "inputs": {"preset_id": "before"}},
+            "3": {"class_type": "ScenePrompterExpand", "inputs": {"scene_prompt": ["1", 0]}},
+        }
+        expanded, _visual, _aliases = self.metadata_module.expand_preset_references(prompt, outer_workflow(prompt), {
+            "after": simple_preset("after", name="after"), "before": simple_preset("before", name="before")})
+        self.assertEqual(list(expanded), ["3", "4", "5", "6", "7", "8"])
+        self.assertEqual(expanded["4"]["inputs"]["scene_prompt"], ["8", 0])
+        self.assertEqual(expanded["3"]["inputs"]["scene_prompt"], ["5", 0])
+        replay = self.presets._scene_node_value(expanded, "5", {}, set())
+        self.assertEqual(self.nodes.ScenePromptExpand().expand(scene_prompt=replay)[0], "before, after")
+
+    def test_large_nested_matrix_expansion_prepares_ids_once_and_visits_each_matrix_once(self):
+        leaf = simple_preset("leaf")
+        rows = [{"row_id": f"row-{index}", "name": f"row-{index}", "path_label": f"row-{index}",
+                 "row_kind": "preset", "preset_id": "leaf"} for index in range(4)]
+        middle = simple_preset("middle")
+        middle["api_graph"]["output"]["11"] = {"class_type": "SceneMatrix", "inputs": {
+            "scene_prompt": ["10", 0], "matrix_json": json.dumps({"version": 1, "sets": rows})}}
+        middle["workflow"]["nodes"][1]["type"] = "SceneMatrix"
+        prompt = {"1": scene_prompt("outside"), "2": {"class_type": "SceneMatrix", "inputs": {
+            "scene_prompt": ["1", 0], "matrix_json": '{"version":1,"sets":[]}'}}}
+        for number in range(3, 27):
+            prompt[str(number)] = {"class_type": "ScenePresetReference", "inputs": {
+                "preset_id": "middle", "scene_prompt": [str(number - 1), 0]}}
+        prompt["27"] = {"class_type": "ScenePrompterExpand", "inputs": {"scene_prompt": ["26", 0]}}
+        snapshots = {"leaf": leaf, "middle": middle}
+        workflow = outer_workflow(prompt)
+        before = copy.deepcopy((prompt, workflow, snapshots))
+        matrices, rewired = [], []
+        inline_matrix = self.metadata_module._inline_matrix_presets
+        replace_links = self.metadata_module._replace_reference_links
+
+        def inspect_matrix(graph, visual, node_id, aliases, state):
+            if graph[node_id]["class_type"] == "SceneMatrix":
+                matrices.append(node_id)
+            return inline_matrix(graph, visual, node_id, aliases, state)
+
+        def inspect_rewire(graph, reference_id, output, consumers):
+            targets = set(consumers.get(reference_id, ()))
+            self.assertTrue(targets)
+            self.assertNotIn(reference_id, {target for target, _name in targets})
+            replace_links(graph, reference_id, output, consumers)
+            for target, name in targets:
+                self.assertEqual(graph[target]["inputs"][name], output)
+            rewired.append(reference_id)
+
+        with mock.patch.object(self.metadata_module, "_new_node_ids", wraps=self.metadata_module._new_node_ids) as allocator, \
+                mock.patch.object(self.presets, "matrix_execution_graph", wraps=self.presets.matrix_execution_graph) as lower_matrix, \
+                mock.patch.object(self.metadata_module, "_inline_matrix_presets", side_effect=inspect_matrix), \
+                mock.patch.object(self.metadata_module, "_replace_reference_links", side_effect=inspect_rewire):
+            expanded, visual, aliases = self.metadata_module.expand_preset_references(prompt, workflow, snapshots)
+        self.assertEqual(allocator.call_count, 1)
+        self.assertEqual(lower_matrix.call_count, 24)
+        self.assertEqual(len(matrices), 121)  # Original + 24 parents + their 96 normal row matrices.
+        self.assertEqual(len(set(matrices)), 121)
+        self.assertEqual(matrices[0], "2")
+        self.assertEqual(len(rewired), 120)
+        self.assertEqual(rewired[:24], [str(number) for number in range(3, 27)])
+        self.assertFalse(any(node["class_type"] == "ScenePresetReference" for node in expanded.values()))
+        self.assertEqual(sum(node["class_type"] == "ScenePrompter" for node in expanded.values()), 97)
+        self.assertEqual(len(visual["nodes"]), len(expanded))
+        self.assertTrue(all(node_id in aliases for node_id in expanded))
+        self.assertEqual((prompt, workflow, snapshots), before)
+
+    def test_lowered_matrix_unregisters_its_old_inputs_before_a_source_reference_expands(self):
+        row = {"row_id": "preset", "name": "preset", "path_label": "preset",
+               "row_kind": "preset", "preset_id": "leaf"}
+        prompt = {"1": scene_prompt("outside"),
+            "2": {"class_type": "SceneMatrix", "inputs": {"scene_prompt": ["3", 0],
+                "matrix_json": json.dumps({"version": 1, "sets": [row]})}},
+            "3": {"class_type": "ScenePresetReference", "inputs": {"preset_id": "leaf", "scene_prompt": ["1", 0]}},
+            "4": {"class_type": "ScenePrompterExpand", "inputs": {"scene_prompt": ["2", 0]}}}
+        snapshots = {"leaf": simple_preset("leaf")}
+        runtime = self.presets._scene_node_value(prompt, "2", snapshots, set())
+        expanded, _visual, _aliases = self.metadata_module.expand_preset_references(prompt, outer_workflow(prompt), snapshots)
+        self.assertEqual(expanded["2"]["class_type"], "ScenePrompterMerge")
+        self.assertEqual(set(expanded["2"]["inputs"]), {
+            "scene_prompt1", "scene_prompt2", "source_node_id", "source_node_name"})
+        replay = self.presets._scene_node_value(expanded, "2", {}, set())
+        for plan in (runtime, replay):
+            self.assertEqual(self.nodes.ScenePromptExpand().expand(scene_prompt=plan)[0], "outside, inside")
 
     def test_reference_filename_survives_inline_metadata_with_a_linked_boolean(self):
         definition = simple_preset("reference-name")
