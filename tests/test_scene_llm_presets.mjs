@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { performance } from "node:perf_hooks";
 import fs from "node:fs";
 import vm from "node:vm";
+import { execFileSync } from "node:child_process";
 import * as switches from "../web/scene_prompt_switches.js";
 import { preparePresetReference, presetOccurrenceChild, collectPresetLLMTargets,
     presetEditorDefinition, parsePresetOverrides, hydratePresetReference, presetReferenceHasLLM, createPresetOperation, createPresetGraph } from "../web/scene_llm_presets.js";
@@ -125,6 +126,20 @@ liveDefinitions.set("outer", revisedOuter);
 const rootReplaced = preparePresetReference(live, liveDefinitions);
 assert.notStrictEqual(rootReplaced, afterReplace, "same Map root entry replacement rebuilds preparation");
 assert.deepEqual(rootReplaced.root.api_graph.output[7].inputs.scene_prompt5, ["5", 0]);
+const identityReference = reference(445);
+const sameCatalog = preparePresetReference(identityReference, definitions);
+const equalCatalog = new Map(definitions);
+const newCatalog = preparePresetReference(identityReference, equalCatalog);
+assert.notStrictEqual(newCatalog, sameCatalog, "a replacement catalog invalidates preparation even with equal entries");
+assert.notStrictEqual(newCatalog.definitionsToken, sameCatalog.definitionsToken);
+assert.strictEqual(preparePresetReference(identityReference, equalCatalog), newCatalog);
+identityReference.widgets[1].value = "{}";
+const serializedChanged = preparePresetReference(identityReference, equalCatalog);
+assert.notStrictEqual(serializedChanged, newCatalog, "serialized local state changes invalidate preparation");
+identityReference.widgets[0].value = "inner";
+const idChanged = preparePresetReference(identityReference, equalCatalog);
+assert.notStrictEqual(idChanged, serializedChanged, "Preset ID changes invalidate preparation");
+assert.equal(idChanged.root.metadata.preset_id, "inner");
 
 const ownInner = structuredClone(inner);
 ownInner.api_graph.output[1].inputs.positive = "owned child";
@@ -527,7 +542,11 @@ assert.equal(nextPrepared.root, null);
 assert.equal(parsePresetOverrides(editorCopy.api_graph.output[5].inputs.llm_presets_json)["."].api_graph.output[1].inputs.positive,
     "edited inside operation", "projected editor copy survives operation disposal");
 const restoredCompact = preparePresetReference(lifecycleReference, sharedDefinitions);
-assert.equal(restoredCompact.definitions, sharedDefinitions, "normal preparation no longer owns a full operation source map");
+assert(!Object.hasOwn(restoredCompact, "definitions"), "normal preparation must not retain the catalog Map");
+assert(!Object.values(restoredCompact).includes(sharedDefinitions));
+assert.equal(typeof restoredCompact.definitionsToken, "symbol");
+assert.strictEqual(preparePresetReference(lifecycleReference, sharedDefinitions), restoredCompact);
+assert(restoredCompact.sharedEntries.size <= sharedDefinitions.size, "only used definitions belong to preparation");
 
 const staleFull = structuredClone(inner); staleFull.metadata.preset_id = "pending-full";
 const staleSources = new Map([["pending-full", compactPreset(staleFull)]]);
@@ -837,3 +856,34 @@ for (const order of [[0, 2], [2, 0]]) {
     assert.equal(presetOccurrenceChild(restoredPrepared.root, 5).api_graph.output[1].inputs.positive, "descendant edited");
     assert.equal(presetOccurrenceChild(restoredPrepared.root, 6).api_graph.output[1].inputs.positive, "shared");
 }
+
+// Keep the Reference and its prepared root alive while collecting the obsolete
+// catalog and a definition that was never used. Run in a separate GC-enabled VM.
+execFileSync(process.execPath, ["--expose-gc", "--input-type=module", "-e", `
+    import assert from "node:assert/strict";
+    import { setImmediate } from "node:timers/promises";
+    import { preparePresetReference, presetReferenceHasLLM } from ${JSON.stringify(new URL("../web/scene_llm_presets.js", import.meta.url).href)};
+    const fixture = (() => {
+        const used = { metadata: { preset_id: "used" }, workflow: { nodes: [] }, api_graph: { output: {
+            "1": { class_type: "ScenePromptLLM", inputs: { description: "neutral", positive: "kept" } },
+            "2": { class_type: "ScenePresetOutput", inputs: { scene_prompt: ["1", 0] } }
+        } } };
+        const unused = { metadata: { preset_id: "unused" }, workflow: { nodes: [] }, api_graph: { output: {} } };
+        const catalog = new Map([["used", used], ["unused", unused]]);
+        const reference = { widgets: [{ name: "preset_id", value: "used" }, { name: "llm_presets_json", value: "" }] };
+        const prepared = preparePresetReference(reference, catalog);
+        assert.deepEqual([...prepared.sharedEntries.keys()], ["used"]);
+        return { reference, prepared, catalog: new WeakRef(catalog), unused: new WeakRef(unused) };
+    })();
+    for (let index = 0; index < 50; index++) {
+        await setImmediate();
+        global.gc();
+        await setImmediate();
+        if (!fixture.catalog.deref() && !fixture.unused.deref()) break;
+    }
+    assert.equal(fixture.catalog.deref(), undefined, "live preparation must release its obsolete catalog");
+    assert.equal(fixture.unused.deref(), undefined, "unused definitions must be collectable with their catalog");
+    assert(presetReferenceHasLLM(fixture.reference), "live Reference remains prepared after collection");
+    assert.equal(fixture.prepared.root.api_graph.output[1].inputs.positive, "kept");
+    assert.equal(fixture.prepared.sharedEntries.get("used").metadata.preset_id, "used");
+`], { stdio: "pipe" });

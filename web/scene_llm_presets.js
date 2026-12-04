@@ -4,6 +4,7 @@ import { createScenePresetSwitchContext } from "./scene_prompt_switches.js";
 const cache = new WeakMap();
 const contexts = new WeakMap();
 const operations = new WeakMap();
+const definitionTokens = new WeakMap();
 const EMPTY = '{"version":1,"presets":{}}';
 const field = (node, name) => node?.widgets?.find((widget) => widget.name === name);
 const copy = (value) => JSON.parse(JSON.stringify(value));
@@ -71,13 +72,18 @@ export function parsePresetOverrides(serialized) {
 export function preparePresetReference(reference, definitions) {
     const serialized = String(field(reference, "llm_presets_json")?.value || "");
     const presetId = String(field(reference, "preset_id")?.value || "");
+    let definitionsToken = definitionTokens.get(definitions);
+    if (!definitionsToken) {
+        definitionsToken = Symbol();
+        definitionTokens.set(definitions, definitionsToken);
+    }
     const previous = cache.get(reference);
-    if (previous?.serialized === serialized && previous.presetId === presetId && previous.definitions === definitions
+    if (previous?.serialized === serialized && previous.presetId === presetId && previous.definitionsToken === definitionsToken
         && sharedEntriesCurrent(previous, definitions))
         return previous;
     let overrides, error = null;
     try { overrides = parsePresetOverrides(serialized); } catch (failure) { overrides = {}; error = failure; }
-    const prepared = { reference, operation: operations.get(definitions), serialized, presetId, definitions, overrides, occurrences: new Map(), localPaths: new Set(), embeddedPaths: new Set(), sharedEntries: new Map(), error,
+    const prepared = { reference, operation: operations.get(definitions), serialized, presetId, definitionsToken, overrides, occurrences: new Map(), localPaths: new Set(), embeddedPaths: new Set(), sharedEntries: new Map(), error,
         revision: (previous?.revision || 0) + 1 };
     prepared.operation?.track(prepared);
     function prepare(id, path, inherited, stack) {

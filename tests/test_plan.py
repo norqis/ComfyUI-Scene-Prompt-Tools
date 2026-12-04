@@ -34,6 +34,29 @@ def prompt_row(label):
 
 
 class ScenePlanTests(unittest.TestCase):
+    def test_prompt_trace_copies_only_used_before_parts_and_still_validates_the_current_row(self):
+        before = {"positive_parts": ["before"], "negative_parts": ["excluded"], "callbacks": object()}
+        current = {**empty_row(), "positive_parts": ["now"]}
+        with mock.patch.object(plan_module, "_clone_row", wraps=plan_module._clone_row) as clone:
+            result = plan_module.with_prompt_trace(current, before, ["added"], ["removed"])
+        self.assertEqual(clone.call_count, 1)
+        self.assertEqual(result["prompt_trace"], {"kind": "delta", "lora_index": None,
+            "before_positive_parts": ["before"], "before_negative_parts": ["excluded"],
+            "added_positive_parts": ["added"], "added_negative_parts": ["removed"]})
+        before["positive_parts"].append("changed")
+        current["positive_parts"].append("changed")
+        self.assertEqual(result["positive_parts"], ["now"])
+        self.assertEqual(result["prompt_trace"]["before_positive_parts"], ["before"])
+        self.assertEqual(plan_module._clone_row(result), result)
+        for invalid in ([], {}, {"positive_parts": [], "negative_parts": "bad"},
+                        {"positive_parts": [1], "negative_parts": []}):
+            with self.subTest(before=invalid), self.assertRaises(ScenePlanError):
+                plan_module.with_prompt_trace(empty_row(), invalid)
+        for key, value in (("callbacks", [None]), ("latent", {"width": 1}),
+                           ("loras", [{}]), ("model_links", {}), ("display_label_groups", [1])):
+            with self.subTest(current=key), self.assertRaises(ScenePlanError):
+                plan_module.with_prompt_trace({**empty_row(), key: value})
+
     def test_lora_descriptors_require_a_known_model_mode_in_version_seven(self):
         self.assertEqual(plan_module.PLAN_VERSION, 7)
         descriptor = {"name": "lora", "strength_model": 1.0, "strength_clip": 1.0, "model_mode": "Anima", "positive_parts": [], "negative_parts": []}

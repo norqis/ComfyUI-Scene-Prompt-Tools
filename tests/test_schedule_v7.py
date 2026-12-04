@@ -21,6 +21,113 @@ def labels(plan):
 
 
 class LazyScheduleTests(unittest.TestCase):
+    def test_trace_operations_return_owned_canonical_rows_with_one_full_clone(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from test_node_plan_semantics import load_nodes
+        from scene_prompt_tools import plan as old, schedule
+
+        with tempfile.TemporaryDirectory() as directory:
+            nodes, _prompt = load_nodes(Path(directory))
+        descriptor = {"name": "style", "strength_model": 1.0, "strength_clip": 0.5, "model_mode": "Anima",
+                      "positive_parts": ["trigger"], "negative_parts": ["avoid"]}
+        row = {**empty_row(), "labels": ["base"], "positive_parts": ["base"], "negative_parts": ["bad"],
+               "display_label_groups": [["group"]], "loras": [copy.deepcopy(descriptor)],
+               "model_links": {key: ["loader", index] for index, key in enumerate(("model", "clip", "vae"))},
+               "latent": {"width": 512, "height": 512, "batch_size": 1}}
+        row["callbacks"] = [{"callback_node_id": "callback", "config": {"nested": {"items": ["config"]}},
+            "frequency": "毎回", "timeout_seconds": 10, "failure_mode": "続行",
+            "current_positive_parts": ["callback"], "current_negative_parts": [], "current_source_node_ids": ["source"],
+            "current_loras": [copy.deepcopy(descriptor)]}]
+        added = {**copy.deepcopy(descriptor), "name": "added", "strength_model": 1, "strength_clip": 0}
+        cases = {"prompt_add": ["tail", ["tail"], ["excluded"], True], "reverse": "全てのノード",
+                 "lora_add": added, "prompt_passthrough": None, "prompt_whole": None}
+        original = copy.deepcopy(row)
+        with patch.dict(sys.modules, {"scene_prompt_tools.nodes": nodes}):
+            for kind, payload in cases.items():
+                with self.subTest(kind=kind):
+                    operation = {"kind": kind, "payload": payload}
+                    expected = copy.deepcopy(row)
+                    trace = {"kind": "delta", "lora_index": None,
+                        "before_positive_parts": ["base"], "before_negative_parts": ["bad"],
+                        "added_positive_parts": [], "added_negative_parts": []}
+                    if kind == "prompt_add":
+                        expected.update(labels=["base", "tail"], positive_parts=["base", "tail"],
+                                        negative_parts=["bad", "excluded"], filename_parts=["tail"])
+                        trace.update(added_positive_parts=["tail"], added_negative_parts=["excluded"])
+                    elif kind == "reverse":
+                        expected.update(positive_parts=["bad"], negative_parts=["base"])
+                        expected["loras"][0].update(positive_parts=["avoid"], negative_parts=["trigger"])
+                        trace.update(kind="whole", added_positive_parts=["bad"], added_negative_parts=["base"])
+                    elif kind == "lora_add":
+                        expected["loras"].append({**copy.deepcopy(added), "strength_model": 1.0, "strength_clip": 0.0})
+                        trace.update(lora_index=1, added_positive_parts=["trigger"], added_negative_parts=["avoid"])
+                    elif kind == "prompt_whole":
+                        trace.update(kind="whole", before_positive_parts=[], before_negative_parts=[],
+                                     added_positive_parts=["base"], added_negative_parts=["bad"])
+                    else:
+                        trace["kind"] = "passthrough"
+                    expected["prompt_trace"] = trace
+                    with patch.object(old, "_clone_row", wraps=old._clone_row) as clone:
+                        result = schedule._apply_operation(row, operation)
+                    self.assertEqual(clone.call_count, 1)
+                    self.assertEqual(result, expected)
+                    self.assertEqual(old._clone_row(result), result)
+                    sibling = schedule._apply_operation(row, operation)
+                    self.assertTrue(all(type(lora["strength_model"]) is float for lora in result["loras"]))
+                    result["callbacks"][0]["config"]["nested"]["items"].append("mutated")
+                    result["callbacks"][0]["current_positive_parts"].append("mutated")
+                    result["callbacks"][0]["current_loras"][0]["positive_parts"].append("mutated")
+                    result["model_links"]["model"][0] = "mutated"
+                    result["latent"]["width"] = 1024
+                    result["display_label_groups"][0].append("mutated")
+                    result["loras"][0]["negative_parts"].append("mutated")
+                    result["loras"][-1]["positive_parts"].append("mutated")
+                    self.assertEqual(row, original)
+                    self.assertEqual(sibling, expected)
+                    self.assertEqual(added["positive_parts"], ["trigger"])
+                    row["callbacks"][0]["config"]["nested"]["items"].append("input-change")
+                    row["loras"][0]["positive_parts"].append("input-change")
+                    self.assertEqual(sibling, expected)
+                    row = copy.deepcopy(original)
+
+    def test_trace_selection_keeps_previous_reverse_delete_and_model_modes_isolated(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from test_node_plan_semantics import load_nodes
+        from scene_prompt_tools import schedule
+
+        with tempfile.TemporaryDirectory() as directory:
+            nodes, _prompt = load_nodes(Path(directory))
+        with patch.dict(sys.modules, {"scene_prompt_tools.nodes": nodes}):
+            plan = queue([branch("a"), branch("b")], order_mode="alternate")
+            lora = {"name": "style", "strength_model": 1, "strength_clip": 0, "model_mode": "Anima",
+                    "positive_parts": ["trigger"], "negative_parts": ["avoid"], "source_node_id": "lora"}
+            for kind, payload in (("prompt_add", ["tail", ["tail"], ["excluded"], False]),
+                                  ("reverse", "直前のノード"), ("delete", ["excluded", "tail"]),
+                                  ("lora_add", lora), ("reverse", "直前のノード"),
+                                  ("model_prompt_add", ["Anima", ["mode", ["anima"], [], False], "", ""])):
+                plan = transform(plan, operation={"kind": kind, "payload": payload})
+            before = copy.deepcopy(plan)
+            for mode in ("Anima", "Illustrious"):
+                for index, label in enumerate(("a", "b")):
+                    selected = schedule.item_for_normalized_plan(plan, index, model_mode=mode)
+                    row = selected["row"]
+                    self.assertEqual(row["positive_parts"], [label, *(["anima"] if mode == "Anima" else [])])
+                    self.assertEqual(row["negative_parts"], [])
+                    self.assertEqual(row["loras"], [{**lora, "strength_model": 1.0, "strength_clip": 0.0,
+                                                     "positive_parts": ["avoid"], "negative_parts": ["trigger"]}])
+                    self.assertEqual(row["prompt_trace"], {"kind": "delta" if mode == "Anima" else "passthrough",
+                        "lora_index": None, "before_positive_parts": [label], "before_negative_parts": [],
+                        "added_positive_parts": ["anima"] if mode == "Anima" else [], "added_negative_parts": []})
+                    snapshot = copy.deepcopy(selected)
+                    row["prompt_trace"]["before_positive_parts"].append("mutated")
+                    row["positive_parts"].append("mutated")
+                    self.assertEqual(schedule.item_for_normalized_plan(plan, index, model_mode=mode), snapshot)
+            self.assertEqual(plan, before)
+
     def test_operation_fingerprints_preserve_v7_and_serialized_event_results(self):
         import hashlib
         import tempfile
