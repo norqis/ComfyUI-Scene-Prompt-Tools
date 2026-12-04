@@ -284,7 +284,11 @@ def with_prompt_trace(
 ):
     """Attach runtime-only prompt provenance for the immediately preceding Scene node."""
     current = _clone_row(row)
-    before = _clone_row(before_row if before_row is not None else empty_row())
+    before = before_row if before_row is not None else empty_row()
+    if not isinstance(before, dict):
+        raise ScenePlanError("Scene Prompt plan row must be an object.")
+    if not {"positive_parts", "negative_parts"}.issubset(before):
+        raise ScenePlanError("Scene Prompt plan row has unsupported or missing fields.")
     if kind not in PROMPT_TRACE_KINDS:
         raise ScenePlanError("Scene Prompt row prompt_trace kind is invalid.")
     if lora_index is not None and (type(lora_index) is not int or lora_index < 0):
@@ -292,8 +296,8 @@ def with_prompt_trace(
     current["prompt_trace"] = {
         "kind": kind,
         "lora_index": lora_index,
-        "before_positive_parts": list(before["positive_parts"]),
-        "before_negative_parts": list(before["negative_parts"]),
+        "before_positive_parts": _require_string_list(before["positive_parts"], "Scene Prompt row positive_parts"),
+        "before_negative_parts": _require_string_list(before["negative_parts"], "Scene Prompt row negative_parts"),
         "added_positive_parts": _require_string_list(
             [] if added_positive_parts is None else list(added_positive_parts),
             "Scene Prompt trace added_positive_parts",

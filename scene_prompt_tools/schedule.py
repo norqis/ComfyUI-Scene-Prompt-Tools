@@ -602,10 +602,10 @@ def _apply_operation(row, operation, model_mode=None):
     elif kind == "model_set":
         next_row = {**row, "model_links": {key: list(value) for key, value in payload.items()}}
     elif kind == "lora_add":
-        descriptor = copy.deepcopy(payload)
+        descriptor = _old._clone_loras([payload])[0]
         index = len(row.get("loras", []))
         next_row = _old.with_prompt_trace(row, row, descriptor["positive_parts"], descriptor["negative_parts"], lora_index=index)
-        next_row["loras"] = [*row.get("loras", []), descriptor]
+        next_row["loras"] = [*next_row.get("loras", []), descriptor]
     elif kind == "prompt_passthrough":
         next_row = _old.with_prompt_trace(row, row, [], [], kind="passthrough")
     elif kind == "prompt_whole":
@@ -632,6 +632,8 @@ def _apply_operation(row, operation, model_mode=None):
         next_row = {**row, "latent": dict(payload)}
     else:
         raise ScenePlanError("Unsupported Scene Prompt map operation.")
+    if kind in {"prompt_add", "reverse", "lora_add", "prompt_passthrough", "prompt_whole"}:
+        return next_row
     return _old._clone_row(next_row)
 
 
