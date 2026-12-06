@@ -815,8 +815,9 @@ class ScenePromptTextDeleteTests(unittest.TestCase):
             '18': {'class_type': 'ScenePromptCallback', 'inputs': {
                 'scene_prompt': ['16', 0], 'callback': ['17', 0],
             }},
+            '23': {'class_type': 'ScenePromptGate', 'inputs': {'scene_prompt': ['18', 0], 'enabled': True}},
             '21': {'class_type': 'ScenePromptLLM', 'inputs': {
-                'scene_prompt': ['18', 0], 'model_mode': 'Illustrious',
+                'scene_prompt': ['23', 0], 'model_mode': 'Illustrious',
                 'description': 'Saved only; no inference during execution.', 'positive': 'saved_llm_tag', 'negative': '',
             }},
             '20': {'class_type': 'ScenePromptRandomRoute', 'inputs': {
@@ -839,6 +840,7 @@ class ScenePromptTextDeleteTests(unittest.TestCase):
 
         plan = self.presets._scene_node_value(api, '21', {}, set(), run_handle=handle)
         self.assertIn('saved_llm_tag', self.text(plan)[0])
+        self.assertIn('23', self.plan.item_for_normalized_plan(plan, 0)['row']['source_node_ids'])
 
     def test_random_route_snapshot_selects_output_slots_and_checks_missing_positive(self):
         import json
