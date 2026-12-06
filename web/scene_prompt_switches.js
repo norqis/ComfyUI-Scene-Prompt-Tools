@@ -84,6 +84,10 @@ export function isSceneSwitch(node) {
     return className(node) === "ComfySwitchNode";
 }
 
+export function isScenePromptGateNode(node) {
+    return className(node) === "ScenePromptGate";
+}
+
 export function sceneLiveSwitchSource(node, inputName) {
     const graph = node?.graph;
     const input = (node?.inputs || []).find((entry) => entry.name === inputName);
@@ -135,6 +139,12 @@ export function sceneLiveSwitchSelection(node) {
     const value = linked === undefined ? field(node, "switch") : linked;
     if (typeof value !== "boolean") throw new Error("スイッチの接続されたBooleanを確定できません。PrimitiveBooleanまたはPresetのスイッチを接続してください。");
     return value ? "on_true" : "on_false";
+}
+
+export function scenePromptGateEnabled(node) {
+    const linked = sceneLiveSwitchValue(node, "enabled", "boolean");
+    const value = linked === undefined ? field(node, "enabled") ?? true : linked;
+    return typeof value === "boolean" ? value : null;
 }
 
 export function sceneLiveReferenceSwitchValues(node, preset = node?.scenePresetGraph) {

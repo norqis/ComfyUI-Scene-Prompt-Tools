@@ -52,6 +52,7 @@ from .plan import (
     random_replay_source_ids,
     matrix_product,
     merge,
+    make_plan,
     multiply_count,
     normalize_plan,
     queue,
@@ -580,7 +581,7 @@ def _slice_workflow_for_output(
 
 SCENE_NODE_TYPES = {
     "ScenePrompter", "ScenePromptLLM", "ScenePrompterMerge", "ScenePrompterQueue", "ScenePromptRandomRoute", "ScenePromptRandomRouteOutput", "ScenePrompterExpand",
-    "ScenePromptCounter", "ScenePromptReverse", "ScenePromptDelete", "SceneMatrix", "ScenePath", "SceneEmptyLatent",
+    "ScenePromptCounter", "ScenePromptGate", "ScenePromptReverse", "ScenePromptDelete", "SceneMatrix", "ScenePath", "SceneEmptyLatent",
     "SceneApplyModel", "SceneApplyLora",
     "ScenePromptCallback",
     "ScenePresetInput", "ScenePresetOutput", "ScenePresetReference",
@@ -2506,6 +2507,38 @@ class ScenePromptToText:
         positive, negative = _resolve_prompt_parts(positive, negative, (), None, seed)
         _record_consumer_selection(run_handle, unique_id, current_index, seed, plan)
         return _join_unique(positive, ", "), _join_unique(negative, ", ")
+
+
+class ScenePromptGate:
+    DESCRIPTION = "有効なら入力したScene経路を通し、無効なら0件にします。Preset Inputのスイッチを「有効」に接続できます。"
+    CATEGORY = "Scene/prompt"
+    RETURN_TYPES = (SCENE_PROMPT_TYPE,)
+    RETURN_NAMES = ("scene_prompt",)
+    FUNCTION = "gate"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "scene_prompt": (SCENE_PROMPT_TYPE, {"lazy": True}),
+                "enabled": ("BOOLEAN", {"default": True, "display_name": "有効", "label": "有効"}),
+            },
+            "hidden": {
+                "unique_id": "UNIQUE_ID",
+                "source_node_id": ("STRING", {"default": "", "hidden": True}),
+                "source_node_name": ("STRING", {"default": "", "hidden": True}),
+            },
+        }
+
+    def check_lazy_status(self, scene_prompt=None, enabled=True, **_kwargs):
+        return ["scene_prompt"] if enabled and scene_prompt is None else []
+
+    def gate(self, scene_prompt=None, enabled=True, unique_id=None, source_node_id="", source_node_name=""):
+        if not enabled:
+            return (make_plan([]),)
+        if scene_prompt is None:
+            raise ScenePlanError("Scene Prompt Gate の scene_prompt を接続してください。")
+        return (with_source_node(scene_prompt, source_node_id or unique_id, source_node_name),)
 
 
 class ScenePromptCounter:

@@ -26,6 +26,7 @@ from .nodes import (
     ScenePromptMerge,
     ScenePromptQueue,
     ScenePromptCounter,
+    ScenePromptGate,
     ScenePromptReverse,
     ScenePromptDelete,
     ScenePromptToText,
@@ -41,7 +42,7 @@ from .nodes import (
 from .runs import get_run_user_id, require_run_context
 from .switches import (SCENE_SWITCHES_TYPE, switch_binding as normalize_switch_values,
                        switch_binding, switch_names, switch_ids, preset_switch_ids, switch_key, switch_settings, resolve_switches,
-                       selected_switch_input, ScenePromptMakeSwitch, make_switch_values)
+                       safe_control, selected_switch_input, ScenePromptMakeSwitch, make_switch_values)
 
 
 PRESET_SCHEMA_VERSION = 1
@@ -67,6 +68,7 @@ SAFE_NODE_CLASSES = {
     "ScenePath": ScenePath,
     "ScenePrompterMerge": ScenePromptMerge,
     "ScenePromptCounter": ScenePromptCounter,
+    "ScenePromptGate": ScenePromptGate,
     "ScenePromptReverse": ScenePromptReverse,
     "ScenePromptDelete": ScenePromptDelete,
     "ScenePrompterQueue": ScenePromptQueue,
@@ -109,6 +111,7 @@ DEFAULT_SOURCE_NODE_NAMES = {
     "ScenePath": "Scene Path",
     "ScenePrompterMerge": "Scene Prompt Merge",
     "ScenePromptCounter": "Scene Prompt Count",
+    "ScenePromptGate": "Scene Prompt Gate",
     "ScenePromptReverse": "Scene Prompt Reverse",
     "ScenePromptDelete": "Scene Prompt Delete",
     "ScenePrompterQueue": "Scene Prompt Queue",
@@ -591,7 +594,7 @@ def _validate_preset_graph(nodes):
             if source_id not in nodes:
                 raise ScenePresetError(f"{_node_label(node_id, node)} の接続先 #{source_id} がありません。")
             source_kind = source_types[input_value[1]]
-            if source_kind in {"INT", "FLOAT", "STRING", "BOOLEAN", SCENE_SWITCHES_TYPE} or class_type == "ComfySwitchNode" or input_name == "enable_downstream_count" or class_type == "ScenePresetReference" and input_name == "switches":
+            if source_kind in {"INT", "FLOAT", "STRING", "BOOLEAN", SCENE_SWITCHES_TYPE} or class_type in {"ComfySwitchNode", "ScenePromptGate"} or input_name == "enable_downstream_count" or class_type == "ScenePresetReference" and input_name == "switches":
                 target_cls = ScenePresetReference if class_type == "ScenePresetReference" else ScenePresetOutput if class_type == BOUNDARY_OUTPUT else SAFE_NODE_CLASSES.get(class_type)
                 if target_cls:
                     schema = target_cls.INPUT_TYPES()
@@ -1125,15 +1128,26 @@ def _switch_bindings(input_values):
             if isinstance(result, tuple) and len(result) == 12}
 
 
+def _scene_gate_enabled(nodes, inputs, bindings=None):
+    enabled = safe_control(nodes, inputs.get("enabled", True), bindings)
+    if type(enabled) is not bool:
+        raise ValueError("Scene Prompt Gate の「有効」にはBoolean値が必要です。")
+    return enabled
+
+
 def _effective_linked_nodes(nodes, node, bindings=None):
-    if node.get("class_type") != "ComfySwitchNode":
+    class_type = node.get("class_type")
+    if class_type not in {"ComfySwitchNode", "ScenePromptGate"}:
         return list(_linked_scene_nodes(node))
+    inputs = _node_inputs(node)
     try:
-        branch = selected_switch_input(nodes, node, bindings)
+        if class_type == "ScenePromptGate":
+            names = ("enabled", "scene_prompt") if _scene_gate_enabled(nodes, inputs, bindings) else ("enabled",)
+        else:
+            names = ("switch", selected_switch_input(nodes, node, bindings))
     except ValueError as exc:
         raise ScenePresetError(str(exc)) from exc
-    return [str(value[0]) for name in ("switch", branch)
-            for value in (_node_inputs(node).get(name),) if is_link(value)]
+    return [str(value[0]) for name in names for value in (inputs.get(name),) if is_link(value)]
 
 
 def _effective_scene_closure(nodes, source_id, bindings=None):
@@ -1346,6 +1360,12 @@ def _scene_node_value_impl(
             name: (raw if name in {"model", "clip", "vae"} else value(raw))
             for name, raw in _node_inputs(node).items()
         }
+    elif class_type == "ScenePromptGate":
+        inputs = _node_inputs(node)
+        enabled = _scene_gate_enabled(nodes, inputs, _switch_bindings(input_values))
+        kwargs = {name: value(raw) for name, raw in inputs.items()
+                  if name != "enabled" and (name != "scene_prompt" or enabled)}
+        kwargs["enabled"] = enabled
     else:
         kwargs = {name: value(raw) for name, raw in _node_inputs(node).items()}
     if class_type in {"ScenePrompter", "SceneMatrix", "ScenePath"}:

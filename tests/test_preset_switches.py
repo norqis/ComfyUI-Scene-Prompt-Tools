@@ -58,14 +58,116 @@ class PresetSwitchTests(unittest.TestCase):
                 template["widgets_values"] = [value["inputs"].get("switch_names_json", "[]"), value["inputs"].get("switch_ids_json", "[]")]
             for slot, name in enumerate(inputs):
                 source, source_slot = value["inputs"][name]
-                links.append([len(links) + 1, int(source), source_slot, int(node_id), slot,
-                              "BOOLEAN" if name == "switch" else "SCENE_SWITCHES" if name == "switches" else "SCENE_PROMPT"])
+                link_type = "BOOLEAN" if name in {"switch", "enabled"} else "SCENE_SWITCHES" if name == "switches" else "SCENE_PROMPT"
+                links.append([len(links) + 1, int(source), source_slot, int(node_id), slot, link_type])
+                if name == "enabled":
+                    template["inputs"][slot]["type"] = link_type
             workflow_nodes.append(template)
         return {"schema_version": 1, "metadata": {"preset_id": preset_id, "name": preset_id, "sha256": "hash"},
                 "api_graph": {"output": nodes}, "workflow": {"nodes": workflow_nodes, "links": links}}
 
     def evaluate(self, preset, vector=None, resolved=None, memo=None):
         return self.module._evaluate_preset_scene(preset, resolved or {}, None, switches=vector, preset_value_memo=memo)
+
+    def test_gate_counts_only_enabled_queue_branches_and_preserves_prompt_trace(self):
+        nodes = importlib.import_module(f"{self.module.__package__}.nodes")
+        gate = nodes.ScenePromptGate()
+        prompt = {**basic_nodes("A")["2"]["inputs"], "scene_prompt": None, "negative_base": "avoid"}
+        original_plan = self.module.ScenePrompt().build(**prompt, unique_id="prompt")[0]
+        enabled_plan = gate.gate(original_plan, unique_id="gate", source_node_name="Gate A")[0]
+        before = nodes.item_for_normalized_plan(original_plan, 0)["row"]
+        after = nodes.item_for_normalized_plan(enabled_plan, 0)["row"]
+        self.assertEqual(after["prompt_trace"], before["prompt_trace"])
+        self.assertIn("gate", after["source_node_ids"])
+        self.assertEqual(nodes.ScenePromptToText().to_text(scene_prompt=enabled_plan, scope=nodes.TEXT_SCOPE_PREVIOUS), ("A", "avoid"))
+        reversed_rows = [nodes.item_for_normalized_plan(
+            nodes.ScenePromptReverse().reverse(plan, reverse_scope=nodes.REVERSE_SCOPE_PREVIOUS)[0], 0)["row"]
+            for plan in (original_plan, enabled_plan)]
+        for row in reversed_rows:
+            self.assertEqual((row["positive_parts"], row["negative_parts"]), (["avoid"], ["A"]))
+        self.assertEqual(reversed_rows[0]["prompt_trace"], reversed_rows[1]["prompt_trace"])
+        disabled_plan = gate.gate(original_plan, enabled=False, unique_id="gate")[0]
+        self.assertEqual(disabled_plan["stats"]["total_batches"], 0)
+        self.assertEqual(disabled_plan["sources"], [])
+        self.assertEqual(gate.check_lazy_status(enabled=False), [])
+        self.assertEqual(gate.check_lazy_status(enabled=True), ["scene_prompt"])
+        with self.assertRaisesRegex(ValueError, "scene_prompt"):
+            gate.gate()
+
+        graph = basic_nodes("A")
+        graph["4"] = copy.deepcopy(graph["2"])
+        graph["4"]["inputs"]["positive_base"] = "B"
+        graph["5"] = node("ScenePromptGate", scene_prompt=["2", 0], enabled=True)
+        graph["6"] = node("ScenePromptGate", scene_prompt=["4", 0], enabled=["10", 0])
+        graph["7"] = node("ScenePrompterQueue", scene_prompt1=["5", 0], scene_prompt2=["6", 0], order_mode="alternate")
+        graph["8"] = node("ScenePromptCounter", scene_prompt=["7", 0], count=3)
+        graph["10"] = node("PrimitiveBoolean", value=True)
+        for active_a, active_b, expected in (
+            (True, True, ["A", "B"] * 3), (False, True, ["B"] * 3),
+            (True, False, ["A"] * 3), (False, False, []),
+        ):
+            with self.subTest(a=active_a, b=active_b):
+                graph["5"]["inputs"]["enabled"] = active_a
+                graph["10"]["inputs"]["value"] = active_b
+                visited = []
+                original = self.module.ScenePrompt.build
+
+                def record(instance, **kwargs):
+                    visited.append(kwargs["positive_base"])
+                    return original(instance, **kwargs)
+
+                with mock.patch.object(self.module.ScenePrompt, "build", record):
+                    plan = self.module._scene_node_value(graph, "8", {}, set())
+                self.assertEqual(set(visited), set(expected))
+                self.assertEqual(plan["stats"]["total_batches"], len(expected))
+                self.assertEqual(plan["stats"]["total_images"], len(expected))
+                self.assertEqual([nodes.ScenePromptExpand().expand(scene_prompt=plan, current_index=i)[0]
+                                  for i in range(len(expected))], expected)
+
+    def test_saved_nested_gate_resolves_switch_ids_and_keeps_gates_on_expansion(self):
+        graph = basic_nodes("A")
+        graph["1"]["inputs"]["switch_ids_json"] = '["a", "b"]'
+        graph["4"] = copy.deepcopy(graph["2"])
+        graph["4"]["inputs"]["positive_base"] = "B"
+        graph["5"] = node("ScenePromptGate", scene_prompt=["2", 0], enabled=["1", 1])
+        graph["6"] = node("ScenePromptGate", scene_prompt=["4", 0], enabled=["1", 2])
+        graph["7"] = node("ScenePrompterQueue", scene_prompt1=["5", 0], scene_prompt2=["6", 0])
+        graph["3"]["inputs"]["scene_prompt"] = ["7", 0]
+        parent = {"1": node("ScenePresetInput", switch_ids_json='["b", "a"]'),
+                  "2": node("ScenePresetReference", preset_id="gates", scene_prompt=["1", 0], switches=["1", 11]),
+                  "3": node("ScenePresetOutput", scene_prompt=["2", 0])}
+        for key, entry in (("gates", graph), ("parent", parent)):
+            fixture = self.preset(key, entry)
+            self.module.save_preset({"preset_id": key, "output_node_id": "3", "api_graph": fixture["api_graph"],
+                                     "workflow": fixture["workflow"]})
+        parent_preset, gate_preset = self.module.load_preset("parent"), self.module.load_preset("gates")
+        snapshots = {"parent": parent_preset, "gates": gate_preset}
+        self.assertEqual(gate_preset["api_graph"]["output"]["5"]["inputs"]["enabled"], ["1", 1])
+        prompt = {"10": node("ScenePresetReference", preset_id="parent", switch_settings_json=json.dumps([False, True] + [None] * 8)),
+                  "20": node("ScenePrompterExpand", scene_prompt=["10", 0]),
+                  "30": node("SceneSaveImage", scene_info=["20", 2])}
+        actual = self.module._scene_node_value(prompt, "10", snapshots, set())
+        nodes = importlib.import_module(f"{self.module.__package__}.nodes")
+        runs = importlib.import_module(f"{self.module.__package__}.runs")
+        handle = runs.create_run_context("default")
+        self.addCleanup(runs.release_run_context, handle, "default")
+        self.addCleanup(self.module.release_scene_preset_snapshot, handle, "default")
+        workflow = self.preset("fixture", prompt)["workflow"]
+        prepared = self.module.snapshot_presets_for_run(handle, {"output": prompt}, "20", workflow=workflow)
+        self.assertEqual((prepared["total_batches"], prepared["total_images"]), (1, 1))
+        positive, _negative, scene_info, *_ = nodes.ScenePromptExpand().expand(scene_prompt=actual, unique_id="20")
+        self.assertEqual(positive, "A")
+        scene_info["run_handle"] = handle
+        for mode, slots in ((nodes.SAVE_METADATA_WORKFLOW, {1, 2}), (nodes.SAVE_METADATA_EXECUTION_PATH, {1})):
+            with self.subTest(mode=mode):
+                expanded, metadata = nodes._metadata_for_save_mode(prompt, {"workflow": workflow}, "30", mode, scene_info, True)
+                gates = [item for item in expanded.values() if item["class_type"] == "ScenePromptGate"]
+                self.assertEqual(len(gates), len(slots))
+                self.assertEqual({entry["inputs"]["enabled"][1] for entry in gates}, slots)
+                self.assertEqual(sum(item["type"] == "ScenePromptGate" for item in metadata["workflow"]["nodes"]), len(slots))
+                replay = self.module._scene_node_value(expanded, expanded["20"]["inputs"]["scene_prompt"][0], {}, set())
+                self.assertEqual(replay["stats"]["total_batches"], 1)
+                self.assertEqual(nodes.ScenePromptExpand().expand(scene_prompt=replay, current_index=0)[0], "A")
 
     def test_fixed_ports_strict_vectors_names_and_id_resolution(self):
         result = self.module.ScenePresetInput().build()

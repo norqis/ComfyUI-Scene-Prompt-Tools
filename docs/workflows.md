@@ -29,6 +29,7 @@ Scene のノードは、`scene_prompt` を受け取り、プロンプトや生�
 | Scene Apply Model / Scene Apply LoRA | 経路ごとのモデル／LoRA を指定する |
 | Scene Preset Input / Output / Reference | Scene のまとまりを保存し、呼び出す |
 | Scene Prompt Make Switch | Preset に渡すスイッチを設定する |
+| Scene Prompt Gate | 有効な経路だけを通し、無効な経路を0件にする |
 | Scene Prompt Callback | Scene 上の位置でコールバックを実行する |
 | Scene Prompt Callback (Discord / Request / Desktop) | コールバックの送信先と内容を設定する |
 | Scene Prompt Expand / Scene Save Image | 計画から生成条件を取り出す／PNG を保存する |
@@ -127,6 +128,19 @@ Preset 内では Scene の計画用ノード、Scene Apply LoRA、入れ子の S
 通常のワークフローでは **Scene Preset Reference** で Preset を選び、後続の Scene ノードへ接続します。**Preset編集** は別タブで内容を開きます。Reference の **ファイル名付与**（初期状態 OFF）は、Preset 内のファイル名要素の後ろにその Reference のノード名を加えます。入れ子ごとに設定できます。
 
 ### スイッチを渡す
+
+ONにした枝を別々に生成するには、枝ごとに **Scene Prompt Gate** を置きます。
+
+```text
+Preset Input の scene_prompt
+  ├→ Scene Prompt A → Gate A ─┐
+  └→ Scene Prompt B → Gate B ─┴→ Queue → Preset Output
+
+Preset Input のスイッチ A → Gate A の「有効」
+Preset Input のスイッチ B → Gate B の「有効」
+```
+
+Reference で A と B が ON なら、Queue の入力順で A、B の2件になります。B が OFF なら A の1件、両方 OFF なら0件です。Preset の外でも「有効」を直接切り替えたり、Boolean を接続したりできます。
 
 ComfyUI 標準の **If/Else Switch**（日本語表示は **スイッチ**、BETA）で Scene の経路を切り替えられます。追加処理を ON/OFF するなら、追加後の経路を `on_true`、元の経路を `on_false` につなぐ構成が基本です。
 
