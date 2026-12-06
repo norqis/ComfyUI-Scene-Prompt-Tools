@@ -12,11 +12,7 @@ export async function verifyScenePromptGates(page) {
         };
         const set = (node, name, value) => { node.widgets.find(widget => widget.name === name).value = value; };
         const link = (from, to, name = "scene_prompt", slot = 0) => {
-            let index = to.inputs.findIndex(input => input.name === name);
-            if (index < 0 && name === "enabled") {
-                to.addInput(name, "BOOLEAN", { widget: { name } });
-                index = to.inputs.length - 1;
-            }
+            const index = to.inputs.findIndex(input => input.name === name);
             if (index < 0 || !from.connect(slot, to, index)) throw new Error(`Cannot connect ${from.type} to ${to.type}.${name}`);
         };
         const refresh = node => window.__sceneSeedRuntimeTest.refreshPresetReference(node);
