@@ -72,13 +72,23 @@ class PresetSwitchTests(unittest.TestCase):
     def test_gate_counts_only_enabled_queue_branches_and_preserves_prompt_trace(self):
         nodes = importlib.import_module(f"{self.module.__package__}.nodes")
         gate = nodes.ScenePromptGate()
-        original_plan = self.module.ScenePrompt().build(**{**basic_nodes("A")["2"]["inputs"], "scene_prompt": None})[0]
+        prompt = {**basic_nodes("A")["2"]["inputs"], "scene_prompt": None, "negative_base": "avoid"}
+        original_plan = self.module.ScenePrompt().build(**prompt, unique_id="prompt")[0]
         enabled_plan = gate.gate(original_plan, unique_id="gate", source_node_name="Gate A")[0]
         before = nodes.item_for_normalized_plan(original_plan, 0)["row"]
         after = nodes.item_for_normalized_plan(enabled_plan, 0)["row"]
         self.assertEqual(after["prompt_trace"], before["prompt_trace"])
         self.assertIn("gate", after["source_node_ids"])
-        self.assertEqual(nodes.ScenePromptToText().to_text(scene_prompt=enabled_plan, scope=nodes.TEXT_SCOPE_PREVIOUS), ("A", ""))
+        self.assertEqual(nodes.ScenePromptToText().to_text(scene_prompt=enabled_plan, scope=nodes.TEXT_SCOPE_PREVIOUS), ("A", "avoid"))
+        reversed_rows = [nodes.item_for_normalized_plan(
+            nodes.ScenePromptReverse().reverse(plan, reverse_scope=nodes.REVERSE_SCOPE_PREVIOUS)[0], 0)["row"]
+            for plan in (original_plan, enabled_plan)]
+        for row in reversed_rows:
+            self.assertEqual((row["positive_parts"], row["negative_parts"]), (["avoid"], ["A"]))
+        self.assertEqual(reversed_rows[0]["prompt_trace"], reversed_rows[1]["prompt_trace"])
+        disabled_plan = gate.gate(original_plan, enabled=False, unique_id="gate")[0]
+        self.assertEqual(disabled_plan["stats"]["total_batches"], 0)
+        self.assertEqual(disabled_plan["sources"], [])
         self.assertEqual(gate.check_lazy_status(enabled=False), [])
         self.assertEqual(gate.check_lazy_status(enabled=True), ["scene_prompt"])
         with self.assertRaisesRegex(ValueError, "scene_prompt"):

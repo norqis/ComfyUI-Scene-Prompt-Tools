@@ -27,6 +27,7 @@ export async function verifyScenePromptGates(page) {
         };
         if (entry) configureSwitches(entry);
         const queue = add("ScenePrompterQueue");
+        set(queue, "order_mode", "alternate");
         const branches = ["A", "B"].map((name, index) => {
             const prompt = add("ScenePrompter"), gate = add("ScenePromptGate");
             set(prompt, "positive_base", name);
@@ -63,13 +64,15 @@ export async function verifyScenePromptGates(page) {
             set(source, "preset_id", "test-gate-parent");
             await refresh(source);
         }
-        const expand = add("ScenePrompterExpand"), image = add("TestSceneTextImage"), save = add("SceneSaveImage");
+        const count = add("ScenePromptCounter"), expand = add("ScenePrompterExpand");
+        const image = add("TestSceneTextImage"), save = add("SceneSaveImage");
+        set(count, "count", 2);
         set(expand, "prefix", "GATE_TEST");
-        link(source, expand);
+        link(source, count); link(count, expand);
         link(expand, image, "positive"); link(expand, image, "negative", 1);
         link(image, save, "images"); link(expand, save, "scene_info", 2);
         const ids = { expand: expand.id, image: image.id, reference: nested ? source.id : null, branches };
-        await app.loadGraphData(app.graph.serialize(), true, true);
+        await app.loadGraphData(app.graph.serialize(), true, true, app.extensionManager.workflow.activeWorkflow);
         if (nested) await refresh(app.graph.getNodeById(ids.reference));
         return ids;
     }, nested);
@@ -113,13 +116,13 @@ export async function verifyScenePromptGates(page) {
     };
 
     const direct = await build(false);
-    await check(direct, ["A", "B"]);
-    for (const [index, expected] of [[1, ["A"]], [0, []]]) {
-        await page.evaluate(id => {
+    await check(direct, ["A", "B", "A", "B"]);
+    for (const [index, value, expected] of [[1, false, ["A", "A"]], [0, false, []], [1, true, ["B", "B"]]]) {
+        await page.evaluate(({ id, value }) => {
             const widget = window.app.graph.getNodeById(id).widgets.find(widget => widget.name === "enabled");
-            widget.value = false;
-            widget.callback?.(false);
-        }, direct.branches[index]);
+            widget.value = value;
+            widget.callback?.(value);
+        }, { id: direct.branches[index], value });
         await check(direct, expected);
     }
 
@@ -129,11 +132,11 @@ export async function verifyScenePromptGates(page) {
         .find(widget => widget.sceneRole === "preset_switch_settings").callback(), nested.reference);
     const settings = page.locator('[data-scene-preset-switch-modal="settings"]');
     const select = (index, value) => settings.locator(`[data-scene-switch-index="${index}"]`).selectOption(value);
-    for (const [index, value, expected] of [[1, "true", ["A"]], [2, "true", ["A", "B"]], [1, "false", ["B"]], [2, "false", []]]) {
+    for (const [index, value, expected] of [[1, "true", ["A", "A"]], [2, "true", ["A", "B", "A", "B"]], [1, "false", ["B", "B"]], [2, "false", []]]) {
         await select(index, value);
         await check(nested, expected);
     }
     await settings.getByRole("button", { name: "閉じる", exact: true }).click();
     await page.evaluate(() => window.app.graph.clear());
-    console.log("real ComfyUI Gate: direct and nested Preset Switch/Queue display, prepare and CPU output agree; OFF emits zero");
+    console.log("real ComfyUI Gate: direct and nested Preset Switch/Queue/Count display, prepare and CPU output agree; OFF emits zero");
 }
