@@ -468,6 +468,16 @@ window.__sceneSeedRuntimeTest = {
         { timeout: 30_000 },
     );
     await page.keyboard.press("Escape");
+    if (process.env.SCENE_NATIVE_PROGRESS_ONLY !== "1") {
+        const allowGateQueue = route => route.continue();
+        await page.route("**/prompt", allowGateQueue);
+        nativeRunChecks = true;
+        try { await (await import("./scene_prompt_gate_runtime.mjs")).verifyScenePromptGates(page); }
+        finally {
+            nativeRunChecks = false;
+            await page.unroute("**/prompt", allowGateQueue);
+        }
+    }
     await fetch(`${url}/scene_test/civitai_lookup`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({mode:"picker"})});
     // Use the real ComfyUI WebSocket and API listener while the JSON acquisition is pending.
     let startProgress, finishProgress;

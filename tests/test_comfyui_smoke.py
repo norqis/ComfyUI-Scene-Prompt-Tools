@@ -541,6 +541,42 @@ class RealComfyUISmokeTests(unittest.TestCase):
                     self.assertNotIn("false_branch" if selected else "true_branch", visited,
                         "preflight and native lazy execution must never visit the other Scene branch")
 
+    def test_gate_native_queue_skips_off_branch_and_reuses_executor(self):
+        prompt_type = self.package.NODE_CLASS_MAPPINGS["ScenePrompter"]
+        original_build = prompt_type.build
+        visited = []
+
+        def record_build(instance, **kwargs):
+            visited.append(kwargs["positive_base"])
+            return original_build(instance, **kwargs)
+
+        graph = {
+            "a": {"class_type": "ScenePrompter", "inputs": _switch_prompt_inputs("A")},
+            "b": {"class_type": "ScenePrompter", "inputs": _switch_prompt_inputs("B")},
+            "enabled": {"class_type": "PrimitiveBoolean", "inputs": {"value": True}},
+            "gate_a": {"class_type": "ScenePromptGate", "inputs": {"scene_prompt": ["a", 0], "enabled": True}},
+            "gate_b": {"class_type": "ScenePromptGate", "inputs": {"scene_prompt": ["b", 0], "enabled": ["enabled", 0]}},
+            "queue": {"class_type": "ScenePrompterQueue", "inputs": {"scene_prompt1": ["gate_a", 0], "scene_prompt2": ["gate_b", 0]}},
+            "expand": {"class_type": "ScenePrompterExpand", "inputs": {"scene_prompt": ["queue", 0],
+                "current_index": 0, "seed_base": 11, "run_id": "auto", "timestamp_dir": False}},
+            "sink": {"class_type": "NativeSwitchSink", "inputs": {"positive": ["expand", 0], "scene_info": ["expand", 2]}},
+        }
+        executor = None
+        for enabled_a, enabled_b, index, expected, total in (
+            (True, False, 0, "A", 1), (True, True, 1, "B", 2),
+            (False, True, 0, "B", 1), (True, False, 0, "A", 1),
+        ):
+            with self.subTest(a=enabled_a, b=enabled_b, index=index):
+                graph["gate_a"]["inputs"]["enabled"] = enabled_a
+                graph["enabled"]["inputs"]["value"] = enabled_b
+                graph["expand"]["inputs"]["current_index"] = index
+                visited.clear()
+                with mock.patch.object(prompt_type, "build", record_build):
+                    prepared, received, executor = self._execute_native_switch_graph(graph, executor)
+                self.assertEqual(prepared["total_batches"], total)
+                self.assertEqual(received, (expected, total))
+                self.assertEqual(set(visited), {name for name, enabled in (("A", enabled_a), ("B", enabled_b)) if enabled})
+
     def test_nested_mapped_switch_native_expansion_duplicate_reference_cache_and_no_inheritance(self):
         presets = sys.modules["scene_prompt_tools_smoke.scene_prompt_tools.presets"]
         leaf = {

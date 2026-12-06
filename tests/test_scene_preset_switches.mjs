@@ -92,6 +92,59 @@ function connect(from, to, name, slot = 0, type = "SCENE_PROMPT") {
 }
 function set(node, name, value) { ctx.findWidget(node, name).value = value; }
 const matrix = count => JSON.stringify({ version: 1, sets: Array.from({ length: count }, (_, i) => ({ ...createMatrixLine(`row${i}`), positive_base: `tag${i}` })) });
+
+{
+    const live = graph(); ctx.app.graph = live;
+    const a = add(live, "ScenePrompter"), b = add(live, "ScenePrompter");
+    a.title = "A"; b.title = "B";
+    const gateA = add(live, "ScenePromptGate", { enabled: true }), gateB = add(live, "ScenePromptGate", { enabled: true });
+    const control = add(live, "PrimitiveBoolean", { value: true });
+    const queue = add(live, "ScenePrompterQueue", { order_mode: "alternate", alternate_block_size: 2 });
+    const count = add(live, "ScenePromptCounter", { count: 2, enable_downstream_count: true });
+    connect(a, gateA, "scene_prompt"); connect(b, gateB, "scene_prompt");
+    connect(control, gateB, "enabled", 0, "BOOLEAN");
+    connect(gateA, queue, "scene_prompt1"); connect(gateB, queue, "scene_prompt2"); connect(queue, count, "scene_prompt");
+    const plan = () => ctx.sceneScheduleForNode(count);
+    const prefix = () => Array.from(ctx.sceneSchedulePrefix(plan(), 12), entry => entry.parts[0]);
+    assert.deepEqual(prefix(), ["A", "A", "B", "B", "A", "A", "B", "B"]);
+    set(control, "value", false);
+    assert.deepEqual(prefix(), ["A", "A", "A", "A"]);
+    assert.equal(ctx.scenePromptStats(count).total, 4);
+    assert.deepEqual(plain(ctx.scenePromptPreviewEntries(gateB)), []);
+    const offLineage = ctx.scenePromptLineageKey(count);
+    b.title = "B edited while disabled";
+    assert.equal(ctx.scenePromptLineageKey(count), offLineage, "OFF branch is absent from lineage");
+    set(gateA, "enabled", false);
+    assert.equal(ctx.scenePromptStats(count).total, 0);
+    assert.deepEqual(prefix(), []);
+    gateB.mode = 4;
+    assert.deepEqual(prefix(), Array(4).fill("B edited while disabled"), "manual bypass still passes the source through");
+
+    const nestedId = "gate-with-independent-switches";
+    const child = { api_graph: { output: {
+        1: { class_type: "ScenePresetInput", inputs: { switch_ids_json: '["gate-a","gate-b"]' } },
+        2: { class_type: "ScenePrompter", inputs: { scene_prompt: ["1", 0], prompt_name: "A" } },
+        3: { class_type: "ScenePrompter", inputs: { scene_prompt: ["1", 0], prompt_name: "B" } },
+        4: { class_type: "ScenePromptGate", inputs: { scene_prompt: ["2", 0], enabled: ["1", 1] } },
+        5: { class_type: "ScenePromptGate", inputs: { scene_prompt: ["3", 0], enabled: ["1", 2] } },
+        6: { class_type: "ScenePrompterQueue", inputs: { scene_prompt1: ["4", 0], scene_prompt2: ["5", 0] } },
+        7: { class_type: "ScenePresetOutput", inputs: { scene_prompt: ["6", 0] } },
+    } } };
+    const parent = { api_graph: { output: {
+        1: { class_type: "ScenePresetInput", inputs: { switch_ids_json: '["gate-a","gate-b"]' } },
+        2: { class_type: "ScenePresetReference", inputs: { scene_prompt: ["1", 0], switches: ["1", 11], preset_id: nestedId } },
+        3: { class_type: "ScenePresetOutput", inputs: { scene_prompt: ["2", 0] } },
+    } } };
+    ctx.scenePresetDisplayGraphs.set(nestedId, child);
+    for (const [active, expected] of [[[1, 2], ["A", "B"]], [[1], ["A"]], [[2], ["B"]], [[], []]]) {
+        const values = switches.resolveSceneSwitchSettings(undefined, JSON.stringify(vector(...active)), ["gate-a", "gate-b", ...Array(8).fill("")]);
+        const plan = ctx.sceneScheduleForPreset("gate-parent", null, new Set(), parent, "gate-parent", values);
+        assert.equal(ctx.scenePresetStats("gate-parent", null, new Set(), parent, values).total, expected.length);
+        assert.equal(plan.stats.total, expected.length);
+        assert.deepEqual(Array.from(ctx.sceneSchedulePrefix(plan, 4), entry => entry.parts[0]), expected);
+    }
+}
+
 for (const configured of [false, true]) {
     const raw = JSON.stringify({ version: 1, sets: configured ? [{ ...createMatrixLine("disabled"), enabled: false }] : [] });
     const live = graph(); ctx.app.graph = live;
