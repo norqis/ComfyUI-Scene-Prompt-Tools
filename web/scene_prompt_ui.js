@@ -10573,16 +10573,61 @@ function installSceneBatchPromptCapture() {
         return;
     }
     const originalQueuePrompt = api.queuePrompt;
-    api.queuePrompt = async function (number, prompt) {
+
+    function resetQueuedSceneCursorWidgets(values, cursorKey, runKey) {
+        if (!values) return values;
+        const hasCursor = Object.hasOwn(values, cursorKey) && values[cursorKey] !== 0;
+        const hasRun = runKey != null && Object.hasOwn(values, runKey) && values[runKey] !== "";
+        if (!hasCursor && !hasRun) return values;
+        const updated = Array.isArray(values) ? values.slice() : { ...values };
+        if (hasCursor) updated[cursorKey] = 0;
+        if (hasRun) updated[runKey] = "";
+        return updated;
+    }
+
+    function syncOrdinarySceneSubmission(prompt, resetCursor) {
+        let hasCursor = false;
+        for (const node of Object.values(prompt?.output || {})) {
+            if (!node?.inputs) continue;
+            const expand = node.class_type === "ScenePrompterExpand";
+            if (expand) node.inputs.run_id = "";
+            if (resetCursor && (expand || node.class_type === "ScenePromptToText")) {
+                node.inputs.current_index = 0;
+                hasCursor = true;
+            }
+        }
+
+        const workflow = prompt?.workflow;
+        if (!hasCursor || !Array.isArray(workflow?.nodes)) return;
+        // History uses the same captured workflow as the execution payload. Never
+        // look up an ID in the live graph, which may have switched tabs.
+        let nodes;
+        for (const [index, node] of workflow.nodes.entries()) {
+            const kind = prompt.output[String(node?.id)]?.class_type;
+            if (kind !== node?.type) continue;
+            const expand = kind === "ScenePrompterExpand";
+            if (!expand && kind !== "ScenePromptToText") continue;
+            const widgets = resetQueuedSceneCursorWidgets(node.widgets_values, expand ? 0 : 1, expand ? 1 : null);
+            const named = resetQueuedSceneCursorWidgets(node.widgets_values_named, "current_index", expand ? "run_id" : null);
+            if (widgets === node.widgets_values && named === node.widgets_values_named) continue;
+            nodes ??= workflow.nodes.slice();
+            nodes[index] = { ...node };
+            if (widgets !== node.widgets_values) nodes[index].widgets_values = widgets;
+            if (named !== node.widgets_values_named) nodes[index].widgets_values_named = named;
+        }
+        if (nodes) prompt.workflow = { ...workflow, nodes };
+    }
+
+    api.queuePrompt = async function (number, prompt, options) {
         const submissionRun = typeof sceneBatchRunFromPrompt === "function" ? sceneBatchRunFromPrompt(prompt) : null;
         const gpuSettings = submissionRun?.gpuSettings || sceneGPUController.snapshot();
         const submissionWorkflow = submissionRun?.workflow
             || (typeof sceneWorkflowFromPrompt === "function" ? sceneWorkflowFromPrompt(prompt) : null);
         if (!submissionRun) {
             syncSceneMatrixPromptInputs(prompt);
-            for (const node of Object.values(prompt?.output || {})) {
-                if (node?.class_type === "ScenePrompterExpand" && node.inputs) node.inputs.run_id = "";
-            }
+            // ComfyUI's Run button supplies previewMethod, even when unset.
+            // Explicit API replay calls can request a particular Scene row.
+            syncOrdinarySceneSubmission(prompt, options != null && Object.hasOwn(options, "previewMethod"));
         }
         const samplerSeedTargets = scenePromptSamplerSeedTargets(prompt);
         applySceneSourceNodeNames(prompt, { onlyMissing: true });

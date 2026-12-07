@@ -52,11 +52,11 @@ const context = {
     readMatrixState(node) { return node.matrixState; },
     serializeMatrixState(state) { return JSON.stringify(state); },
     api: {
-        async queuePrompt(_number, prompt) {
+        async queuePrompt(_number, prompt, options) {
             if (prompt.output?.["3"]) throw new Error("queue failed");
             if (prompt.output?.["4"]) return { received: structuredClone(prompt) };
             context.queued += 1;
-            return { prompt_id: `prompt-${context.queued}`, received: structuredClone(prompt) };
+            return { prompt_id: `prompt-${context.queued}`, received: structuredClone(prompt), options };
         },
         async fetchApi() { return { ok: true, payload: { claimed: true } }; },
     },
@@ -233,9 +233,40 @@ context.installSceneBatchPromptCapture();
             current_index: 2, run_id: "", seed_base: 41, seed_base_literal: true,
         } },
     } });
-    assert.equal(standardScene.received.output["5"].inputs.current_index, 2, "normal Queue keeps the selected Scene row");
+    assert.equal(standardScene.received.output["5"].inputs.current_index, 2, "explicit API replay keeps the selected Scene row");
     assert.equal(standardScene.received.output["5"].inputs.seed_base, 123456, "normal Queue shares a fresh positive seed");
     assert.equal(standardScene.received.output["5"].inputs.seed_base_literal, false);
+
+    const expandWidget = { id: 5, type: "ScenePrompterExpand", widgets_values: [2, "saved-run", 41],
+        widgets_values_named: { current_index: 2, run_id: "saved-run", seed_base: 41 } };
+    const textWidget = { id: 6, type: "ScenePromptToText", widgets_values: ["all", 3, 44] };
+    const unrelatedWidget = { id: 7, type: "ScenePrompterExpand", widgets_values: [4, "other-run", 45] };
+    const workflow = { id: "captured-workflow", nodes: [expandWidget, textWidget, unrelatedWidget] };
+    const workflowBefore = structuredClone(workflow);
+    const nativePrompt = { output: {
+        "5": { class_type: "ScenePrompterExpand", inputs: { current_index: 2, run_id: "saved-run", seed_base: 41 } },
+        "6": { class_type: "ScenePromptToText", inputs: { current_index: 3, seed_base: 44 } },
+    }, workflow };
+    const nativeOptions = { previewMethod: undefined, partialExecutionTargets: ["5", "6"] };
+    const beforeNativePrepare = context.prepareSceneRunContext;
+    let cursorsAtPrepare;
+    context.prepareSceneRunContext = async (prompt) => {
+        cursorsAtPrepare = Object.values(prompt.output).map((node) => node.inputs.current_index);
+        return beforeNativePrepare(prompt);
+    };
+    const nativeScene = await context.api.queuePrompt(0, nativePrompt, nativeOptions);
+    context.prepareSceneRunContext = beforeNativePrepare;
+    assert.deepEqual(cursorsAtPrepare, [0, 0], "native Queue resets both Scene consumers before preparation");
+    assert.deepEqual(Object.values(nativeScene.received.output).map((node) => node.inputs.current_index), [0, 0]);
+    assert.strictEqual(nativeScene.options, nativeOptions, "the native options object is forwarded unchanged");
+    assert.deepEqual(nativeScene.received.workflow.nodes[0].widgets_values, [0, "", 41]);
+    assert.deepEqual(nativeScene.received.workflow.nodes[0].widgets_values_named, { current_index: 0, run_id: "", seed_base: 41 });
+    assert.deepEqual(nativeScene.received.workflow.nodes[1].widgets_values, ["all", 0, 44]);
+    assert.strictEqual(nativePrompt.workflow.nodes[2], unrelatedWidget, "an unsubmitted node is not copied or reset");
+    assert.deepEqual(workflow, workflowBefore, "queued history normalization cannot modify the source workflow");
+    const normalizedWorkflow = nativePrompt.workflow;
+    await context.api.queuePrompt(0, nativePrompt, nativeOptions);
+    assert.strictEqual(nativePrompt.workflow, normalizedWorkflow, "an already-normalized history requires no copy");
 
     const importedScene = await context.api.queuePrompt(0, { output: {
         "6": { class_type: "ScenePrompterExpand", inputs: {
@@ -335,11 +366,11 @@ context.installSceneBatchPromptCapture();
         normal.output["20"].inputs.run_handle = "";
         normal.output["20"].inputs.current_index = 2;
         const ownedBefore = JSON.stringify(run.firstPromptSnapshot), beforeNormal = preparations;
-        const normalResult = await context.api.queuePrompt(0, normal);
+        const normalResult = await context.api.queuePrompt(0, normal, nativeOptions);
         await new Promise(resolve => setImmediate(resolve));
         assert.equal(preparations, beforeNormal + 1, "a fresh normal prompt cannot borrow a live batch merely by run_id");
         assert.equal(normalResult.received.output["20"].inputs.run_id, "");
-        assert.equal(normalResult.received.output["20"].inputs.current_index, 2, "normal generation keeps its selected index");
+        assert.equal(normalResult.received.output["20"].inputs.current_index, 0, "native Queue starts at row zero while a batch owns another prompt");
         assert.notEqual(normalResult.received.output["20"].inputs.seed_base, 11);
         assert(Object.values(normalResult.received.output).every(node => node.inputs.run_handle === `fresh-${preparations}`));
         assert.equal(context.sceneRunHandlesByPromptId.get(normalResult.prompt_id), `fresh-${preparations}`);
@@ -361,6 +392,7 @@ context.installSceneBatchPromptCapture();
             assert.equal(preparations, before, "owned batch iterations reuse their captured preparation");
             assert(Object.values(queued.received.output).every(node => node.inputs.run_handle === run.runHandle));
             assert.equal(queued.received.output["20"].inputs.run_id, run.runId);
+            assert.equal(queued.received.output["20"].inputs.current_index, index, "owned batch advances independently");
         }
         context.sceneBatchRun = null; context.sceneBatchRunsById.clear(); context.sceneBatchDetachedRuns.clear();
     }
