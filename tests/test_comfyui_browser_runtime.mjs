@@ -610,30 +610,37 @@ window.__sceneSeedRuntimeTest = {
             const add = type => { const node = window.LiteGraph.createNode(type); app.graph.add(node); return node; };
             const set = (node, name, value) => { node.widgets.find(widget => widget.name === name).value = value; };
             const connect = (source, target, name) => source.connect(0, target, target.inputs.findIndex(input => input.name === name));
-            const input = add('ScenePresetInput'), scene = add('ScenePrompter'), output = add('ScenePresetOutput');
-            set(scene, 'positive_base', 'cold_normal_execution');
-            connect(input, scene, 'scene_prompt'); connect(scene, output, 'scene_prompt');
+            const input = add('ScenePresetInput'), first = add('ScenePrompter'), next = add('ScenePrompter');
+            const queue = add('ScenePrompterQueue'), output = add('ScenePresetOutput');
+            set(first, 'positive_base', 'initial_first_scene');
+            set(next, 'positive_base', 'later_scene');
+            connect(input, first, 'scene_prompt'); connect(input, next, 'scene_prompt');
+            connect(first, queue, 'scene_prompt1'); connect(next, queue, 'scene_prompt2');
+            connect(queue, output, 'scene_prompt');
             const graph = await app.graphToPrompt();
-            const response = await fetch('/scene_presets/save', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ preset_id: 'native-stale-index', output_node_id: String(output.id), api_graph: graph, workflow: graph.workflow }) });
-            if (!response.ok) throw new Error(await response.text());
+            const save = async () => {
+                const response = await fetch('/scene_presets/save', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ preset_id: 'native-stale-index', output_node_id: String(output.id), api_graph: graph, workflow: graph.workflow }) });
+                if (!response.ok) throw new Error(await response.text());
+            };
+            await save();
             app.graph.clear();
-            const reference = add('ScenePresetReference'), expand = add('ScenePrompterExpand'), preview = add('PreviewAny');
+            const reference = add('ScenePresetReference'), expand = add('ScenePrompterExpand'), text = add('ScenePromptToText');
+            const preview = add('PreviewAny'), textPreview = add('PreviewAny');
             set(reference, 'preset_id', 'native-stale-index');
             await window.__sceneSeedRuntimeTest.refreshPresetReference(reference);
             connect(reference, expand, 'scene_prompt'); connect(expand, preview, 'source');
-            return { expand: expand.id, preview: preview.id };
+            connect(reference, text, 'scene_prompt'); connect(text, textPreview, 'source');
+            // Replace the saved Preset after the visible Reference has loaded
+            // its initial revision, without starting or warming a Scene batch.
+            graph.output[String(first.id)].inputs.positive_base = 'updated_first_scene';
+            const saved = graph.workflow.nodes.find(node => String(node.id) === String(first.id));
+            saved.widgets_values[saved.widgets_values.indexOf('initial_first_scene')] = 'updated_first_scene';
+            if (saved.widgets_values_named) saved.widgets_values_named.positive_base = 'updated_first_scene';
+            await save();
+            return { expand: expand.id, text: text.id, preview: preview.id, textPreview: textPreview.id };
         });
-        for (const runId of ['', 'saved-old-run']) {
-            const before = runRequests.length;
-            await page.evaluate(async ({ id, runId }) => {
-                const expand = window.app.graph.getNodeById(id);
-                expand.widgets.find(widget => widget.name === 'current_index').value = 39;
-                expand.widgets.find(widget => widget.name === 'run_id').value = runId;
-                await window.app.queuePrompt(0, 1);
-            }, { id: ids.expand, runId });
-            const request = staleIndexRequests.at(-1);
-            assert(request, 'native ordinary Queue sends a prompt without starting a batch');
+        const historyFor = async (request) => {
             const historyDeadline = Date.now() + 30_000;
             let history;
             while (Date.now() < historyDeadline) {
@@ -642,16 +649,46 @@ window.__sceneSeedRuntimeTest = {
                 if (history?.status?.completed || history?.status?.status_str === 'error') break;
                 await new Promise(resolveTimer => setTimeout(resolveTimer, 50));
             }
+            return history;
+        };
+        for (const [index, runId] of [[1, ''], [39, 'saved-old-run']]) {
+            const before = runRequests.length;
+            await page.evaluate(async ({ ids, index, runId }) => {
+                const app = window.app;
+                const field = (id, name) => app.graph.getNodeById(id).widgets.find(widget => widget.name === name);
+                for (const id of [ids.expand, ids.text]) field(id, 'current_index').value = index;
+                field(ids.expand, 'run_id').value = runId;
+                await app.queuePrompt(0, 1);
+            }, { ids, index, runId });
+            const request = staleIndexRequests.at(-1);
+            assert(request, 'native ordinary Queue sends a prompt without starting a batch');
+            const history = await historyFor(request);
             assert.equal(history?.status?.status_str, 'success', JSON.stringify(history?.status));
-            assert.deepEqual(history.outputs[String(ids.preview)].text, ['cold_normal_execution']);
-            assert.equal(request.prompt[String(ids.expand)].inputs.current_index, 39, 'ordinary submission preserves the saved workflow controls');
+            assert.deepEqual(history.outputs[String(ids.preview)].text, ['updated_first_scene']);
+            assert.deepEqual(history.outputs[String(ids.textPreview)].text, ['updated_first_scene']);
+            assert.equal(request.prompt[String(ids.expand)].inputs.current_index, 0);
+            assert.equal(request.prompt[String(ids.text)].inputs.current_index, 0);
             assert.equal(request.prompt[String(ids.expand)].inputs.run_id, '');
+            const historyNodes = request.extra_data.extra_pnginfo.workflow.nodes;
+            assert.deepEqual(historyNodes.find(node => String(node.id) === String(ids.expand)).widgets_values.slice(0, 2), [0, '']);
+            assert.equal(historyNodes.find(node => String(node.id) === String(ids.text)).widgets_values[1], 0);
             assert.equal(runRequests.slice(before).filter(path => path.endsWith('/prepare')).length, 1);
-            assert.equal(await page.evaluate(id => window.app.graph.getNodeById(id).widgets.find(widget => widget.name === 'current_index').value,
-                ids.expand), 39, 'recovery does not edit the live workflow');
+            assert.deepEqual(await page.evaluate(ids => [ids.expand, ids.text].map(id => window.app.graph.getNodeById(id)
+                .widgets.find(widget => widget.name === 'current_index').value), ids), [index, index], 'the live workflow is not edited');
         }
-        assert.equal(staleIndexRequests.length, 2);
-        console.log('real ComfyUI cold normal Queue with Preset and stale index 39 succeeds without warming a continuous run');
+        await page.evaluate(async (ids) => {
+            const app = window.app, { api } = await import('/scripts/api.js');
+            for (const id of [ids.expand, ids.text]) app.graph.getNodeById(id).widgets.find(widget => widget.name === 'current_index').value = 1;
+            await api.queuePrompt(0, await app.graphToPrompt());
+        }, ids);
+        assert.equal(staleIndexRequests.length, 3);
+        const replay = staleIndexRequests.at(-1);
+        assert.equal(replay.prompt[String(ids.expand)].inputs.current_index, 1, 'direct indexed replay remains available');
+        const replayHistory = await historyFor(replay);
+        assert.equal(replayHistory?.status?.status_str, 'success', JSON.stringify(replayHistory?.status));
+        assert.deepEqual(replayHistory.outputs[String(ids.preview)].text, ['later_scene']);
+        assert.deepEqual(replayHistory.outputs[String(ids.textPreview)].text, ['later_scene']);
+        console.log('real ComfyUI Run ignores in-range and out-of-range stale cursors, uses an updated Preset, and records the same first row for both consumers');
     } finally {
         nativeRunChecks = false;
         await page.unroute('**/prompt', allowStaleIndexQueue);
