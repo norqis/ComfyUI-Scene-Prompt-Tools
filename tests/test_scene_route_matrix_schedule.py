@@ -79,6 +79,38 @@ class RouteMatrixScheduleTests(unittest.TestCase):
         self.assertEqual(prompts(result), [["A", "one"]] * 2 + [["B", "two"]] * 6)
         self.assertEqual(prompts(schedule.multiply_count(result, 10)), prompts(result))
 
+    def test_downstream_count_keeps_free_matrix_events_in_one_stream(self):
+        a = schedule.with_source_node(
+            schedule.multiply_count(bound("A", "one", "two"), 1, enable_downstream_count=False), "a",
+        )
+        b = schedule.with_source_node(bound("B", "one", "two"), "b")
+        c = schedule.with_source_node(bound("C", "one", "two"), "c")
+        for free in ([b], [b, c]):
+            with self.subTest(free=len(free)):
+                joined = schedule.queue([a, *free])
+                counted = schedule.multiply_count(schedule.matrix_for_routes(joined, rows_for), 2)
+                reference = schedule.multiply_count(schedule.merge(joined, scene("one", "two")), 2)
+                self.assertEqual(prompts(counted), prompts(reference))
+
+                # Exercise ranking later repeated rows after other visible
+                # routes are removed from an execution-path PNG plan.
+                first_b_repeat = 2 + 2 * len(free)
+                for offset in (0, 1):
+                    selected = schedule.item_for_normalized_plan(counted, first_b_repeat + offset)
+                    visible = {"a", "b", "c"}
+                    index = schedule.replay_index_for_event(counted, selected["event_ref"], {"b"}, visible)
+                    self.assertEqual(index, 2 + offset)
+
+    def test_composite_preset_rows_also_keep_one_downstream_stream(self):
+        joined = schedule.queue([bound("A", "one", "two", count=2), bound("B", "one", "two", count=2)])
+
+        def composite_rows(route):
+            return schedule.queue([rows_for(route)], order_mode="alternate")
+
+        routed = schedule.matrix_for_routes(joined, composite_rows)
+        reference = schedule.merge(joined, schedule.queue([scene("one", "two")], order_mode="alternate"))
+        self.assertEqual(prompts(schedule.multiply_count(routed, 2)), prompts(schedule.multiply_count(reference, 2)))
+
     def test_saved_getter_output_keeps_which_arm_provided_the_binding(self):
         a = set_variable(bound("A", "one"), "first", input_scene_prompt=scene("captured A"))
         b = set_variable(bound("B", "two"), "first", input_scene_prompt=scene("captured B"))

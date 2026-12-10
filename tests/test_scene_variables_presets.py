@@ -310,6 +310,32 @@ class SceneVariablesPresetTests(unittest.TestCase):
                 self.assertEqual(failed["status"], 400, failed)
                 self.assertIn("変数「edited」", failed["payload"]["error"])
 
+    def test_selected_png_keeps_matrix_event_order_after_fixed_queue_arm_is_pruned(self):
+        graph = self.matrix_after_queue()
+        graph["4"] = node("SceneMatrix", matrix_json=json.dumps({"version": 1, "sets": [
+            matrix_line("B1", positive_base="saved B1"), matrix_line("B2", positive_base="saved B2"),
+        ]}))
+        graph["8"] = node("ScenePromptCounter", scene_prompt=["5", 0], count=1, enable_downstream_count=False)
+        graph["7"]["inputs"].update(scene_prompt1=["8", 0], order_mode="input_order")
+        graph["9"]["inputs"]["scene_prompt"] = ["7", 0]
+        graph["10"] = node("ScenePromptCounter", scene_prompt=["9", 0], count=2)
+        graph["20"]["inputs"]["scene_prompt"] = ["10", 0]
+        workflow = self.workflow(graph)
+        response = self.prepare(graph, workflow=workflow)
+        self.assertEqual(response["status"], 200, response)
+        handle = response["payload"]["run_handle"]
+        original = self.plan(graph, handle)
+        expected_b = ["pass B, saved B1", "pass B, saved B2"] * 2
+        self.assertEqual(self.texts(original), ["pass A, saved A1", "pass A, saved A2", *expected_b])
+        original_text, _, info, *_ = self.nodes.ScenePromptExpand().expand(scene_prompt=original, unique_id="20", current_index=4)
+        info["run_handle"] = handle
+        replay, _ = self.nodes._metadata_for_save_mode(
+            graph, {"workflow": workflow}, "30", self.nodes.SAVE_METADATA_EXECUTION_PATH, info, True,
+        )
+        replay_text = self.texts(self.plan(replay))
+        self.assertEqual(replay_text, expected_b)
+        self.assertEqual(replay_text[replay["20"]["inputs"]["current_index"]], original_text)
+
     def test_preset_validation_rejects_invalid_getter_slot_and_name_type(self):
         leaf = self.nested_getter()
         bad_slot = copy.deepcopy(leaf)

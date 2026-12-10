@@ -995,7 +995,6 @@ def matrix_for_routes(upstream, rows_for_route):
     source = normalize_plan(upstream)
     scope = variable_scope(source)
     rhs_by_scope, projections, updates = {}, {}, {}
-    event_major = any(_contains_composite(unit) for unit in source["units"])
 
     def rhs(first, local_scope, path):
         # The row graph receives a variable-only seed; its text never uses
@@ -1061,11 +1060,9 @@ def matrix_for_routes(upstream, rows_for_route):
             first = attach_variable_scope(_plan([unit]), local_scope)
             rows = rhs(first, local_scope, path)
             width = rows["stats"]["total_batches"]
-            if event_major and width:
-                result = _unit("product", left=without_variable_scope(first), right=without_variable_scope(rows))
-            else:
-                combined = merge(first, rows)
-                result = _unit("sequence", plan=without_variable_scope(combined)) if len(combined["units"]) != 1 else combined["units"][0]
+            # A routed Matrix substitutes its rows at each Queue event. This
+            # also holds for the single surviving route in a selected PNG.
+            result = _unit("product", left=without_variable_scope(first), right=without_variable_scope(rows))
             width *= unit["stats"]["total_batches"]
             width = width // total if width % total == 0 else None
         elif kind == "sequence":
@@ -1145,6 +1142,11 @@ def matrix_for_routes(upstream, rows_for_route):
         return result, width
 
     compiled, _ = compile_plan(source, scope, ())
+    if compiled["units"] and (len(compiled["units"]) != 1 or not _contains_composite(compiled["units"][0])):
+        # A composite Matrix remains one stream even after its routes have
+        # been compiled. Downstream Count repeats the free events in order,
+        # rather than repeating each individual branch/row in place.
+        compiled = _plan([_unit("sequence", plan=compiled)], boundary=compiled["contains_queue_boundary"])
     return attach_variable_scope(mark_prompt_whole(compiled), update_route_scopes(scope, updates))
 
 

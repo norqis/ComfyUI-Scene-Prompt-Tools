@@ -166,7 +166,7 @@ ComfyUI 標準の **If/Else Switch**（日本語表示は **スイッチ**、BET
 
 連続生成では、実行される経路に未登録の Getter があれば、画像の生成を開始する前に止まります。保存した Scene を取り出す経路の件数は、連続生成の開始時に計算されます。
 
-Queue で枝が合流した後も、Matrix の Preset 行にある Getter は、その画像が通る枝の値を読みます。たとえば Queue が A、B の順なら、A の Scene には A が保存した値、B の Scene には B が保存した値が使われます。Matrix を枝ごとに置く必要はありません。
+Queue で枝が合流した後も、Matrix の Preset 行にある Getter は、その画像が通る枝の値を読みます。たとえば Queue が A、B の順なら、A の Scene には A が保存した値、B の Scene には B が保存した値が使われます。変数を読む Matrix は、Queue の各回に対応する行を順に出してから、Queue の次の回に進みます。Matrix を枝ごとに置く必要はありません。
 
 ## モデルと LoRA
 
