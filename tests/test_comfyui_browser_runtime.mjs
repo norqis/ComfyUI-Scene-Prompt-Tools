@@ -468,7 +468,18 @@ window.__sceneSeedRuntimeTest = {
         { timeout: 30_000 },
     );
     await page.keyboard.press("Escape");
-    if (process.env.SCENE_NATIVE_PROGRESS_ONLY !== "1") {
+    const presetExportOnly = process.env.SCENE_NATIVE_PRESET_EXPORT_ONLY === "1";
+    if (presetExportOnly || (process.env.SCENE_NATIVE_PROGRESS_ONLY !== "1" && process.env.SCENE_NATIVE_VARIABLE_ONLY !== "1")) {
+        const realQueue = route => route.continue();
+        await page.route("**/prompt", realQueue);
+        nativeRunChecks = true;
+        try { await (await import("./scene_preset_export_v1_runtime.mjs")).verifyScenePresetExportV1(page); }
+        finally {
+            nativeRunChecks = false;
+            await page.unroute("**/prompt", realQueue);
+        }
+    }
+    if (!presetExportOnly && process.env.SCENE_NATIVE_PROGRESS_ONLY !== "1") {
         const allowVariableQueue = route => route.continue();
         await page.route("**/prompt", allowVariableQueue);
         nativeRunChecks = true;
@@ -478,7 +489,7 @@ window.__sceneSeedRuntimeTest = {
             await page.unroute("**/prompt", allowVariableQueue);
         }
     }
-    if (process.env.SCENE_NATIVE_VARIABLE_ONLY !== "1") {
+    if (!presetExportOnly && process.env.SCENE_NATIVE_VARIABLE_ONLY !== "1") {
     if (process.env.SCENE_NATIVE_PROGRESS_ONLY !== "1") {
         const allowGateQueue = route => route.continue();
         await page.route("**/prompt", allowGateQueue);

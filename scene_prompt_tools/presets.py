@@ -15,7 +15,7 @@ from comfy_execution.graph_utils import is_link
 
 from .llm_node import ScenePromptLLM
 from .prompt import SCENE_PROMPT_TYPE, ScenePrompt
-from .plan import UnboundSceneVariableError, make_plan, mark_prompt_whole, seed_plan, transform, with_source_node
+from .plan import UnboundSceneVariableError, make_plan, mark_prompt_whole, normalize_plan, seed_plan, transform, with_source_node
 from .storage import public_user_directory, is_windows_reserved_name
 from .nodes import (
     SceneEmptyLatent,
@@ -38,8 +38,10 @@ from .nodes import (
     ScenePromptCallbackDiscord,
     ScenePromptCallbackRequest,
     ScenePromptCallbackDesktop,
+    _prune_workflow_node_links,
     _prune_workflow_reroutes,
     _parse_matrix_data, _normalize_matrix_sets,
+    _workflow_link_parts,
 )
 from .runs import get_run_user_id, require_run_context
 from .variables import inherit_matrix_variable_scope, variable_scope
@@ -63,11 +65,48 @@ _CANCELLED_RUNS = OrderedDict()
 _RESOLVING_RUNS = {}
 _CANCELLED_RUNS_TTL_SECONDS = 5 * 60
 
+
+class SceneExpandedMatrix:
+    DESCRIPTION = "PNG保存時に展開したMatrix行を、入力されたScene経路ごとに計算します。"
+    CATEGORY = "Scene/internal"
+    RETURN_TYPES = (SCENE_PROMPT_TYPE,)
+    RETURN_NAMES = ("scene_prompt",)
+    FUNCTION = "build"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "scene_prompt": (SCENE_PROMPT_TYPE,),
+                "rows": (SCENE_PROMPT_TYPE, {"rawLink": True, "lazy": True}),
+                "matrix_seed": (SCENE_PROMPT_TYPE, {"rawLink": True, "lazy": True}),
+            },
+            "optional": {"run_handle": ("STRING", {"default": "", "hidden": True})},
+            "hidden": {
+                "prompt": "PROMPT",
+                "unique_id": "UNIQUE_ID",
+                "source_node_id": ("STRING", {"default": "", "hidden": True}),
+                "source_node_name": ("STRING", {"default": "", "hidden": True}),
+            },
+        }
+
+    def build(self, scene_prompt, rows, matrix_seed, run_handle="", prompt=None, unique_id=None,
+              source_node_id="", source_node_name=""):
+        user_id = get_run_user_id(run_handle) if run_handle else "default"
+        resolved = snapshot_presets_for_metadata(run_handle, user_id) if run_handle else {}
+        if not run_handle:
+            occurrences = prepare_preset_occurrences(_scene_prompt_closure(prompt, rows[0]), resolved, user_id)
+            resolved["__occurrences__"] = occurrences
+        return (expanded_matrix_plan(prompt, scene_prompt, rows, matrix_seed, resolved, user_id, run_handle,
+                                     source_node_id=source_node_id or unique_id, source_node_name=source_node_name),)
+
+
 SAFE_NODE_CLASSES = {
     "ScenePromptMakeSwitch": ScenePromptMakeSwitch,
     "ScenePrompter": ScenePrompt,
     "ScenePromptLLM": ScenePromptLLM,
     "SceneMatrix": SceneMatrix,
+    "SceneExpandedMatrix": SceneExpandedMatrix,
     "ScenePath": ScenePath,
     "ScenePrompterMerge": ScenePromptMerge,
     "ScenePromptCounter": ScenePromptCounter,
@@ -113,6 +152,7 @@ DEFAULT_SOURCE_NODE_NAMES = {
     "ScenePrompter": "Scene Prompt",
     "ScenePromptLLM": "Scene Prompt (LLM)",
     "SceneMatrix": "Scene Matrix",
+    "SceneExpandedMatrix": "Scene Matrix (Expanded)",
     "ScenePath": "Scene Path",
     "ScenePrompterMerge": "Scene Prompt Merge",
     "ScenePromptCounter": "Scene Prompt Count",
@@ -498,12 +538,6 @@ def _connected_preset_nodes(nodes, output_node_id):
     return {node_id: copy.deepcopy(node) for node_id, node in nodes.items() if str(node_id) in connected}
 
 
-def _workflow_link_parts(link):
-    if not isinstance(link, list) or len(link) < 4:
-        return None
-    return str(link[1]), str(link[3])
-
-
 def _workflow_physical_ancestors(workflow, output_node_id):
     links = workflow.get("links")
     if not isinstance(links, list):
@@ -513,7 +547,7 @@ def _workflow_physical_ancestors(workflow, output_node_id):
         parts = _workflow_link_parts(link)
         if parts is None:
             continue
-        source_id, target_id = parts
+        source_id, target_id = parts[1], parts[3]
         reverse_links.setdefault(target_id, []).append(source_id)
     connected = set()
     stack = [str(output_node_id)]
@@ -524,19 +558,6 @@ def _workflow_physical_ancestors(workflow, output_node_id):
         connected.add(node_id)
         stack.extend(reverse_links.get(node_id, ()))
     return connected
-
-
-def _prune_workflow_node_links(nodes, links):
-    link_ids = {link[0] for link in links if isinstance(link, list) and link}
-    for node in nodes:
-        if not isinstance(node, dict):
-            continue
-        for slot in node.get("inputs", []) if isinstance(node.get("inputs"), list) else []:
-            if isinstance(slot, dict) and slot.get("link") not in link_ids:
-                slot["link"] = None
-        for slot in node.get("outputs", []) if isinstance(node.get("outputs"), list) else []:
-            if isinstance(slot, dict) and isinstance(slot.get("links"), list):
-                slot["links"] = [link_id for link_id in slot["links"] if link_id in link_ids]
 
 
 def _connected_preset_workflow(workflow, node_ids, output_node_id):
@@ -553,14 +574,10 @@ def _connected_preset_workflow(workflow, node_ids, output_node_id):
     ]
     links = result.get("links")
     if isinstance(links, list):
-        result["links"] = [
-            link for link in links
-            if isinstance(link, list)
-            and len(link) >= 4
-            and str(link[1]) in connected
-            and str(link[3]) in connected
-        ]
-        _prune_workflow_node_links(result["nodes"], result["links"])
+        kept = [(link, parts[0]) for link in links if (parts := _workflow_link_parts(link)) is not None
+                and parts[1] in connected and parts[3] in connected]
+        result["links"] = [link for link, _link_id in kept]
+        _prune_workflow_node_links(result["nodes"], {link_id for _link, link_id in kept})
         _prune_workflow_reroutes(result)
     return result
 
@@ -998,7 +1015,23 @@ def matrix_row_references(node_id, node):
         }} for row in rows if row.get("row_kind") == "preset" and row["enabled"]}
 
 
-def matrix_execution_graph(node_id, node, source_id=None):
+def matrix_uses_variables(node_id, node, resolved, *, source_id=None):
+    """Check row Presets in their actual occurrence paths, including overrides."""
+    occurrences = resolved.get("__occurrences__", {})
+    pending = [(path, preset_id) for path, preset_id, _ in _find_references({str(source_id or node_id): node})]
+    while pending:
+        path, preset_id = pending.pop()
+        preset = occurrences.get(path) or resolved.get(preset_id)
+        if preset is None:
+            continue
+        nodes = _preset_nodes(preset)
+        if any(node.get("class_type") in VARIABLE_NODE_TYPES for node in nodes.values()):
+            return True
+        pending.extend((f"{path}/{child_id}", child_preset_id) for child_id, child_preset_id, _ in _find_references(nodes))
+    return False
+
+
+def matrix_execution_graph(node_id, node, source_id=None, *, route_aware=False):
     """Lower Preset rows to the existing Scene graph, without expanding its events."""
     inputs = _node_inputs(node)
     raw_rows = _parse_matrix_data(inputs.get("matrix_json", ""))["sets"]
@@ -1045,11 +1078,16 @@ def matrix_execution_graph(node_id, node, source_id=None):
             next_sources.append(join_id)
         sources = next_sources
         level += 1
-    graph[node_id] = {"class_type": "ScenePrompterMerge", "_meta": node.get("_meta", {}), "inputs": {
-        "scene_prompt2": [sources[0], 0], "source_node_id": source_id,
-        "source_node_name": _source_node_name(node),
-        **({"scene_prompt1": upstream, "scene_scope_only_right": True} if upstream is not None else {}),
-    }}
+    inputs = {"source_node_id": source_id, "source_node_name": _source_node_name(node)}
+    if route_aware and seed is not None:
+        graph[node_id] = {"class_type": "SceneExpandedMatrix", "_meta": node.get("_meta", {}), "inputs": {
+            **inputs, "scene_prompt": upstream, "rows": [sources[0], 0], "matrix_seed": seed,
+        }}
+    else:
+        graph[node_id] = {"class_type": "ScenePrompterMerge", "_meta": node.get("_meta", {}), "inputs": {
+            **inputs, "scene_prompt2": [sources[0], 0],
+            **({"scene_prompt1": upstream, "scene_scope_only_right": True} if upstream is not None else {}),
+        }}
     return graph
 
 
@@ -1068,9 +1106,31 @@ def matrix_preset_plan(matrix_json, upstream, run_handle, source_id, source_name
             resolved = {}
             occurrences = prepare_preset_occurrences({node_id: node}, resolved, user_id)
             resolved = {**resolved, "__occurrences__": occurrences}
-    graph = matrix_execution_graph(node_id, node, source_id)
-    return _scene_node_value(graph, node_id, resolved, set(), {"__matrix_input__": upstream if upstream is not None else seed_plan()},
+    source = normalize_plan(upstream)
+    # No variable-aware work for ordinary Matrix plans. The occurrence path is
+    # derived from planner IDs, which can differ from labels in stored PNGs.
+    from .schedule import has_split_variable_routes
+
+    prefix = "/".join(part.split("@", 1)[1] for part in _preset_stack)
+    route_aware = has_split_variable_routes(source) and matrix_uses_variables(
+        node_id, node, resolved, source_id=f"{prefix}/{node_id}" if prefix else node_id)
+    graph = matrix_execution_graph(node_id, node, source_id, route_aware=route_aware)
+    return _scene_node_value(graph, node_id, resolved, set(), {"__matrix_input__": source},
                              user_id, run_handle, preset_stack=_preset_stack, preset_value_memo=_preset_value_memo)
+
+
+def _workflow_widget_value(node, name, slot, default):
+    named = node.get("widgets_values_named")
+    if isinstance(named, dict) and name in named:
+        return named[name]
+    values = node.get("widgets_values")
+    if isinstance(values, dict):
+        return values.get(name, default)
+    return values[slot] if isinstance(values, list) and len(values) > slot else default
+
+
+def _workflow_matrix_json(node):
+    return _workflow_widget_value(node, "matrix_json", 0, node.get("properties", {}).get("scene_matrix_json", ""))
 
 
 def _workflow_references(workflow):
@@ -1080,8 +1140,7 @@ def _workflow_references(workflow):
     references = []
     for node in nodes:
         if isinstance(node, dict) and node.get("type") == "SceneMatrix" and node.get("mode") not in {2, 4}:
-            values = node.get("widgets_values", [])
-            serialized = node.get("widgets_values_named", {}).get("matrix_json", values[0] if values else node.get("properties", {}).get("scene_matrix_json", ""))
+            serialized = _workflow_matrix_json(node)
             for reference_id, reference in matrix_row_references(str(node.get("id")), {"inputs": {"matrix_json": serialized}}).items():
                 references.append((reference_id, reference["inputs"]["preset_id"], reference))
         if (
@@ -1090,8 +1149,7 @@ def _workflow_references(workflow):
             or node.get("mode") in {2, 4}
         ):
             continue
-        values = node.get("widgets_values")
-        preset_id = str(values[0] or "").strip() if isinstance(values, list) and values else ""
+        preset_id = str(_workflow_widget_value(node, "preset_id", 0, "") or "").strip()
         references.append((str(node.get("id") or ""), preset_id, node))
     return references
 
@@ -1349,6 +1407,17 @@ def _scene_node_value_impl(
             raise ScenePresetError(f"Switch の {branch} が未接続です。")
         memo[node_id] = value(inputs[branch])
         return memo[node_id]
+    if class_type == "SceneExpandedMatrix":
+        inputs = _node_inputs(node)
+        path = "/".join(part.split("@", 1)[1] for part in preset_stack)
+        result = expanded_matrix_plan(
+            nodes, value(inputs.get("scene_prompt")), inputs["rows"], inputs["matrix_seed"],
+            resolved, user_id, run_handle, input_values, preset_stack, preset_value_memo,
+            source_node_id=inputs.get("source_node_id") or (f"{path}/{node_id}" if path else node_id),
+            source_node_name=_source_node_name(node),
+        )
+        memo[node_id] = result
+        return result
     if class_type == "ScenePresetReference":
         preset_id = _clean_preset_id(_node_inputs(node).get("preset_id"))
         reference_path = "/".join(part for part in [*(part.split("@", 1)[1] for part in preset_stack), node_id] if part)
@@ -1506,7 +1575,12 @@ def _scene_node_value(
         visiting.add(current_id)
         frames.append((current_id, True))
         try:
-            dependencies = _effective_linked_nodes(nodes, node, _switch_bindings(input_values))
+            if node.get("class_type") == "SceneExpandedMatrix":
+                # Evaluate the raw row program only inside its scoped seed.
+                upstream = _node_inputs(node).get("scene_prompt")
+                dependencies = [str(upstream[0])] if is_link(upstream) else []
+            else:
+                dependencies = _effective_linked_nodes(nodes, node, _switch_bindings(input_values))
         except ScenePresetError as exc:
             raise ScenePresetResolutionError(f"{_node_label(current_id, node)}: {exc}", current_id) from exc
         for linked_id in reversed(dependencies):
@@ -1638,9 +1712,8 @@ def snapshot_presets_for_run(run_id, api_graph, expand_node_id=None, user_id="de
         local_memo = {}
         for reference_node_id, preset_id, node in references:
             if node.get("class_type") != "ScenePresetReference":
-                values = node.get("widgets_values", [])
                 node = {"class_type": "ScenePresetReference", "inputs": {"preset_id": preset_id,
-                    "llm_presets_json": values[2] if len(values) > 2 else "{}"}}
+                    "llm_presets_json": _workflow_widget_value(node, "llm_presets_json", 2, "{}")}}
             try:
                 occurrences.update(prepare_preset_occurrences({reference_node_id: node}, resolved, user_id, local_memo))
             except ScenePresetError as exc:
@@ -1825,6 +1898,32 @@ def _variable_seed(source):
     if source is not None and source["stats"]["total_batches"] == 0:
         return make_plan([])
     return inherit_matrix_variable_scope(seed_plan(), source)
+
+
+def expanded_matrix_plan(nodes, upstream, rows, matrix_seed, resolved, user_id="default", run_handle="",
+                         input_values=None, preset_stack=(), preset_value_memo=None,
+                         *, source_node_id="", source_node_name=""):
+    from .schedule import has_split_variable_routes, matrix_for_routes
+
+    if not is_link(rows) or not is_link(matrix_seed) or matrix_seed[1] != 0:
+        raise ScenePresetError("展開済みMatrixの行または変数入力が未接続です。")
+    seed_id = str(matrix_seed[0])
+    upstream = normalize_plan(upstream)
+    preset_value_memo = {} if preset_value_memo is None else preset_value_memo
+
+    def rows_for_route(route):
+        # Compile only the row program. The incoming Scene remains on the
+        # left of the Matrix product; its variable scope alone is available
+        # inside each editable row and its nested Presets.
+        inputs = {**(input_values or {}), seed_id: ScenePresetInput().build(scene_variables=route)}
+        result = _scene_node_value(nodes, rows[0], resolved, set(), inputs, user_id, run_handle,
+                                   preset_stack=preset_stack, preset_value_memo=preset_value_memo)
+        return _output_value(nodes, rows, result)
+
+    if has_split_variable_routes(upstream):
+        return with_source_node(matrix_for_routes(upstream, rows_for_route), source_node_id, source_node_name)
+    return ScenePromptMerge().merge(upstream, rows_for_route(upstream), source_node_id=source_node_id,
+                                    source_node_name=source_node_name, scene_scope_only_right=True)[0]
 
 
 def expand_preset_reference(

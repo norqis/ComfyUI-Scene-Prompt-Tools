@@ -80,6 +80,7 @@ const SCENE_PLAN_NODE_CLASS_TYPES = new Set([
     "ScenePromptLLM",
     "ScenePrompter",
     "SceneMatrix",
+    "SceneExpandedMatrix",
     "ScenePath",
     "ScenePrompterMerge",
     "ScenePromptCounter",
@@ -105,6 +106,7 @@ const SCENE_SOURCE_NODE_CLASS_TYPES = new Set([
     "ScenePromptLLM",
     "ScenePrompter",
     "SceneMatrix",
+    "SceneExpandedMatrix",
     "ScenePath",
     "ScenePrompterMerge",
     "ScenePromptCounter",
@@ -4169,6 +4171,10 @@ function scenePromptTitle(node) {
 
 function sceneSourceNodeName(node) {
     const classType = nodeClassName(node);
+    if (classType === "ScenePromptCounter" && node.properties?.scene_prompt_trace_kind === "whole") {
+        const sourceName = String(node.properties.scene_preset_source_name || "").trim();
+        if (sourceName) return sourceName;
+    }
     const defaultName = SCENE_NODE_DISPLAY_NAMES[classType] || classType || "Scene Prompt";
     const title = String(node?.title || "").trim();
     return title && title !== classType && title !== defaultName ? title : defaultName;
@@ -6069,6 +6075,7 @@ function isScenePromptSourceNode(node) {
         || isScenePromptGateNode(node)
         || nodeClassName(node) === "ScenePromptSetter"
         || nodeClassName(node) === "ScenePromptGetter"
+        || nodeClassName(node) === "SceneExpandedMatrix"
         || isScenePromptReverseNode(node)
         || isScenePromptDeleteNode(node)
         || isScenePromptQueueNode(node)
@@ -7568,6 +7575,8 @@ function scenePresetStats(presetId, upstream, stack = new Set(), preferredPreset
             } else if (node.class_type === "ScenePromptSetter" || node.class_type === "ScenePromptGetter") {
                 result = node.class_type === "ScenePromptGetter" && outputSlot === 1
                     ? { ...result, error: SCENE_VARIABLE_COUNT_DEFERRED } : source("scene_prompt") || result;
+            } else if (node.class_type === "SceneExpandedMatrix") {
+                result = { ...result, error: SCENE_VARIABLE_COUNT_DEFERRED };
             } else if (node.class_type === "ScenePrompter" || node.class_type === "ScenePromptLLM") {
                 result = source("scene_prompt") || sceneStatsSeed();
             } else if (node.class_type === "SceneMatrix") {
@@ -7771,6 +7780,7 @@ function scenePromptStats(node, seen = new Set(), memo = new Map()) {
         const bypassSource = sceneBypassInputSource(node);
         return finish(bypassSource ? scenePromptStatsForLinkedSource(node, sceneBypassInputName(node), bypassSource, new Set(seen), memo) : emptyScenePromptStats());
     }
+    if (nodeClassName(node) === "SceneExpandedMatrix") return finish({ ...emptyScenePromptStats(), error: SCENE_VARIABLE_COUNT_DEFERRED });
 
     const settingsError = scenePromptSettingsError(node);
     if (settingsError) return finish({ ...emptyScenePromptStats(), error: settingsError });
@@ -8484,6 +8494,7 @@ function sceneScheduleForPreset(presetId, upstream, stack = new Set(), preferred
             else if (entry.class_type === "ScenePromptSetter" || entry.class_type === "ScenePromptGetter")
                 plan = entry.class_type === "ScenePromptGetter" && outputSlot === 1
                     ? sceneScheduleError(SCENE_VARIABLE_COUNT_DEFERRED) : source("scene_prompt") || sceneSchedulePlan();
+            else if (entry.class_type === "SceneExpandedMatrix") plan = sceneScheduleError(SCENE_VARIABLE_COUNT_DEFERRED);
             else if (["ScenePrompterQueue", "ScenePromptRandomRouteOutput"].includes(entry.class_type)) {
                 const names = Array.from(SCENE_PROMPT_QUEUE_INPUT_NAMES).sort((a, b) => Number(a.slice(12)) - Number(b.slice(12)));
                 const connected = names.map((name) => ({ name, plan: source(name) })).filter(({ plan: child }) => !!child);
@@ -8563,6 +8574,7 @@ function sceneScheduleForNode(node, seen = new Set(), outputSlot = 0) {
         return plan;
     };
     if (isSceneNodeBypassed(node)) return finish(sceneScheduleForLinkedInput(node, sceneBypassInputName(node), seen) || sceneSchedulePlan());
+    if (nodeClassName(node) === "SceneExpandedMatrix") return finish(sceneScheduleError(SCENE_VARIABLE_COUNT_DEFERRED));
     const settingsError = scenePromptSettingsError(node);
     if (settingsError) return finish(sceneScheduleError(settingsError));
     if (isSceneSwitch(node)) return finish(sceneScheduleForLinkedInput(node, sceneLiveSwitchSelection(node), new Set(seen)) || sceneSchedulePlan());
@@ -10067,6 +10079,7 @@ function sceneRunTargetNodes(apiGraph) {
     return Object.values(apiGraph?.output || {}).filter((node) => (
         node?.class_type === "ScenePrompter"
         || node?.class_type === "SceneMatrix"
+        || node?.class_type === "SceneExpandedMatrix"
         || node?.class_type === "ScenePath"
         || node?.class_type === "ScenePresetReference"
         || node?.class_type === "ScenePrompterExpand"
@@ -10078,6 +10091,7 @@ function applySceneRunHandle(apiGraph, runHandle) {
     const targetNodes = Object.values(apiGraph?.output || {}).filter((node) => (
         node?.class_type === "ScenePrompter"
         || node?.class_type === "SceneMatrix"
+        || node?.class_type === "SceneExpandedMatrix"
         || node?.class_type === "ScenePath"
         || node?.class_type === "ScenePresetReference"
         || node?.class_type === "ScenePrompterExpand"
@@ -10419,7 +10433,8 @@ function buildSceneBatchCachedPrompt(prompt, expandNodeId) {
         if (node.class_type === "ComfySwitchNode") sceneSwitchIds.add(id);
         for (const [name, value] of Object.entries(node.inputs || {})) {
             if (/^scene_prompt\d*$/u.test(name) || (node.class_type === "ComfySwitchNode" && ["on_true", "on_false"].includes(name))
-                || (node.class_type === "ScenePromptSetter" && name === "input_scene_prompt") || name === "scene_variables")
+                || (node.class_type === "ScenePromptSetter" && name === "input_scene_prompt") || name === "scene_variables"
+                || (node.class_type === "SceneExpandedMatrix" && (name === "rows" || name === "matrix_seed")))
                 scenePending.push(scenePromptInputSourceId(value));
         }
     }

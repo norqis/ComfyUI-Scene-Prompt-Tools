@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from copy import copy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 @dataclass(frozen=True, eq=False)
 class _Binding:
@@ -20,6 +20,7 @@ class _QueueScope:
     count_mode: str
     boundary: bool
     locked: object
+    marker: object = field(default_factory=object)
 
 
 @dataclass(frozen=True, eq=False)
@@ -97,16 +98,79 @@ def without_variable_scope(plan):
     return _attach(plan, None)
 
 
-def queued_variable_scope(target, inputs, mode, block, count_mode, boundary, *, locked=None):
+def queue_variable_scope(inputs, mode, block, count_mode, boundary, *, locked=None):
     if not any(variable_scope(plan) is not None for plan in inputs):
-        return target
+        return None
     arms = tuple((variable_scope(plan), plan["random_guards"], None)
                  if plan["stats"]["total_batches"] != 0 else
                  (None, plan["random_guards"], without_variable_scope(plan))
                  for plan in inputs if plan["random_guards"] or plan["stats"]["total_batches"] != 0)
     if not any(scope is not None for scope, _, _ in arms):
-        return target
-    return _attach(target, _QueueScope(arms, mode, block, count_mode, boundary, locked))
+        return None
+    return _QueueScope(arms, mode, block, count_mode, boundary, locked)
+
+
+def attach_variable_scope(plan, scope):
+    return _attach(plan, scope)
+
+
+def _map_scope(scope, replace_scope, memo):
+    """Rewrite a binding DAG without copying the immutable saved plans."""
+    if scope is None or scope in memo:
+        return memo.get(scope)
+    changed = replace_scope(scope)
+    if changed is not scope:
+        memo[scope] = changed
+        return changed
+    mapped = scope
+    if isinstance(scope, _Binding):
+        previous = _map_scope(scope.previous, replace_scope, memo)
+        if previous is not scope.previous:
+            mapped = replace(scope, previous=previous)
+    elif isinstance(scope, _QueueScope):
+        arms = tuple((_map_scope(arm, replace_scope, memo), guards, empty) for arm, guards, empty in scope.inputs)
+        if any(a[0] is not b[0] for a, b in zip(arms, scope.inputs)):
+            mapped = replace(scope, inputs=arms)
+    elif isinstance(scope, _MergeScope):
+        left = _map_scope(scope.left, replace_scope, memo)
+        right = _map_scope(scope.right, replace_scope, memo)
+        if left is None or right is None or left is right:
+            mapped = left if left is not None else right
+        elif left is not scope.left or right is not scope.right:
+            mapped = _MergeScope(left, right)
+    elif isinstance(scope, _MatrixScope):
+        parent = _map_scope(scope.parent, replace_scope, memo)
+        if parent is not scope.parent:
+            mapped = _MatrixScope(parent) if parent is not None else None
+    memo[scope] = mapped
+    return mapped
+
+
+def project_queue_scope(scope, marker, arm):
+    return _map_scope(scope, lambda item: item.inputs[arm][0]
+                      if isinstance(item, _QueueScope) and item.marker is marker else item, {})
+
+
+def update_route_scopes(scope, updates):
+    if not updates:
+        return scope
+
+    def rewrite(scope, path):
+        def replace_arms(item):
+            if not isinstance(item, _QueueScope):
+                return item
+            arms = []
+            for index, (arm, guards, empty) in enumerate(item.inputs):
+                branch = (*path, (item.marker, index))
+                changed = updates.get(branch, arm)
+                if changed is arm:
+                    changed = rewrite(arm, branch)
+                arms.append((changed, guards, empty))
+            return replace(item, inputs=tuple(arms)) if any(a[0] is not b[0] for a, b in zip(arms, item.inputs)) else item
+
+        return _map_scope(scope, replace_arms, {})
+
+    return rewrite(scope, ())
 
 
 def merged_variable_scope(target, left, right):
@@ -202,8 +266,9 @@ def _lookup(scope, name, node_name, memo, through_matrix=False):
             if saved is _MISSING:
                 raise _missing_error(name, node_name)
             values.append(_rebind_guards(saved, guards))
-        value = queue(values, order_mode=cursor.mode, alternate_block_size=cursor.block,
-                      downstream_count_mode=cursor.count_mode, queue_boundary=cursor.boundary, _locked=cursor.locked)
+        value = without_variable_scope(queue(values, order_mode=cursor.mode, alternate_block_size=cursor.block,
+                                             downstream_count_mode=cursor.count_mode, queue_boundary=cursor.boundary,
+                                             _locked=cursor.locked, _binding_origin=cursor))
     memo[cursor_key] = memo[key] = value
     return value
 

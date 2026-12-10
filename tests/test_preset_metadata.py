@@ -179,6 +179,15 @@ def bypassed_preset(preset_id, placement):
     return result
 
 
+def workflow_v1(workflow):
+    node_id = workflow.pop("last_node_id")
+    link_id = workflow.pop("last_link_id")
+    workflow.update(version=1, state={"lastNodeId": node_id, "lastLinkId": link_id, "lastRerouteId": 9})
+    keys = ("id", "origin_id", "origin_slot", "target_id", "target_slot", "type")
+    workflow["links"] = [dict(zip(keys, link)) for link in workflow["links"]]
+    return workflow
+
+
 class PresetMetadataTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -237,8 +246,9 @@ class PresetMetadataTests(unittest.TestCase):
         seed["properties"]["scene_switch_values"] = copy.deepcopy(binding)
         inside = workflow_node("4", "ScenePrompter", [40, 60], ("scene_prompt",))
         counter = workflow_node("5", "ScenePromptCounter", [300, 60], ("scene_prompt",))
-        counter.update(title="Scene Preset Reference", widgets_values=[1, True],
-                       properties={"Node name for S&R": "ScenePromptCounter", "scene_prompt_trace_kind": "whole"})
+        counter.update(title="Scene Preset Output", widgets_values=[1, True],
+                       properties={"Node name for S&R": "ScenePromptCounter", "scene_prompt_trace_kind": "whole",
+                                   "scene_preset_source_name": "Scene Preset Reference"})
         for node, input_links, output_links in (
                 (merge, [1, 2], []), (seed, [], [3]), (inside, [3], [4]), (counter, [4], [1, 2])):
             for socket, link in zip(node["inputs"], input_links):
@@ -303,10 +313,10 @@ class PresetMetadataTests(unittest.TestCase):
         inline_matrix = self.metadata_module._inline_matrix_presets
         replace_links = self.metadata_module._replace_reference_links
 
-        def inspect_matrix(graph, visual, node_id, aliases, state):
+        def inspect_matrix(graph, visual, node_id, aliases, state, preset_snapshots=None):
             if graph[node_id]["class_type"] == "SceneMatrix":
                 matrices.append(node_id)
-            return inline_matrix(graph, visual, node_id, aliases, state)
+            return inline_matrix(graph, visual, node_id, aliases, state, preset_snapshots)
 
         def inspect_rewire(graph, reference_id, output, consumers):
             targets = set(consumers.get(reference_id, ()))
@@ -1278,6 +1288,81 @@ class PresetMetadataTests(unittest.TestCase):
         node_ids = {str(node["id"]) for node in saved_workflow["nodes"]}
         self.assertEqual(node_ids, set(saved_prompt))
         self.assertTrue(all(str(link[1]) in node_ids and str(link[3]) in node_ids for link in saved_workflow["links"]))
+
+    def test_png_preset_expansion_preserves_workflow_v1_links_and_bypass(self):
+        child = bypassed_preset("one", "first")
+        authored_titles = {11: "Authored interior", 12: "Authored bypass", 13: "Authored output"}
+        for child_node in child["workflow"]["nodes"]:
+            if child_node["id"] in authored_titles:
+                child_node["title"] = authored_titles[child_node["id"]]
+        workflow_v1(child["workflow"])
+        self.put_snapshots({"one": child})
+        prompt = {
+            "1": scene_prompt("outside"),
+            "2": {"class_type": "ScenePresetReference", "inputs": {"preset_id": "one", "scene_prompt": ["1", 0]}},
+            "9": {"class_type": "SceneSaveImage", "inputs": {"images": ["2", 0]}},
+        }
+        workflow = outer_workflow(prompt)
+        workflow["links"] = [[1, 1, 0, 2, 1, "SCENE_PROMPT"], [2, 2, 0, 9, 0, "SCENE_PROMPT"]]
+        by_id = {node["id"]: node for node in workflow["nodes"]}
+        by_id[2]["title"] = "Calling reference"
+        by_id[1]["outputs"][0]["links"] = [1]
+        by_id[2]["inputs"][1]["link"] = 1
+        by_id[2]["outputs"][0]["links"] = [2]
+        by_id[9]["inputs"][0]["link"] = 2
+        workflow_v1(workflow)
+        workflow["state"].update(lastNodeId=100, lastLinkId=200)
+        info = {"use_run_dir": False, "file_index": 1, "run_handle": self.run_handle,
+                "source_node_ids": ["1", "2/11", "2"]}
+        for mode in (self.nodes.SAVE_METADATA_WORKFLOW, self.nodes.SAVE_METADATA_EXECUTION_PATH):
+            with self.subTest(mode=mode):
+                result = self.nodes.SceneSaveImage().save_images(
+                    [torch.zeros((8, 8, 3))], "workflow-v1", metadata_mode=mode, expand_preset_contents=True,
+                    scene_info=info, prompt=prompt, extra_pnginfo={"workflow": workflow}, unique_id="9",
+                )
+                with Image.open(Path(result["result"][1])) as image:
+                    saved = json.loads(image.text["workflow"])
+                self.assertEqual(saved["version"], 1)
+                self.assertNotIn("last_node_id", saved)
+                self.assertNotIn("last_link_id", saved)
+                self.assertEqual(saved["state"]["lastRerouteId"], 9)
+                nodes = {node["id"]: node for node in saved["nodes"]}
+                self.assertEqual({node.get("title") for node in nodes.values() if node["id"] > 100}, set(authored_titles.values()))
+                boundary, = [node for node in nodes.values() if "scene_preset_source_name" in node["properties"]]
+                self.assertEqual((boundary["type"], boundary["title"], boundary["properties"]["scene_preset_source_name"]),
+                                 ("ScenePromptCounter", "Authored output", "Calling reference"))
+                bypass, = [node["id"] for node in nodes.values() if node["mode"] == 4]
+                self.assertGreater(bypass, 100)
+                self.assertNotIn(2, nodes)
+                self.assertEqual(saved["state"]["lastNodeId"], max(nodes))
+                self.assertTrue(all(isinstance(link, dict) and link["id"] > 200 for link in saved["links"]))
+                self.assertEqual(saved["state"]["lastLinkId"], max(link["id"] for link in saved["links"]))
+                self.assertEqual({link["origin_id"] for link in saved["links"] if link["target_id"] == bypass}, {1})
+                for link in saved["links"]:
+                    source = nodes[link["origin_id"]]["outputs"][link["origin_slot"]]
+                    target = nodes[link["target_id"]]["inputs"][link["target_slot"]]
+                    self.assertIn(link["id"], source["links"])
+                    self.assertEqual(target["link"], link["id"])
+
+    def test_full_expansion_includes_canvas_only_matrix_preset_rows(self):
+        self.put_snapshots({"one": simple_preset("one")})
+        prompt = {"1": scene_prompt("outside"), "9": {"class_type": "SceneSaveImage", "inputs": {"images": ["1", 0]}}}
+        workflow = outer_workflow(prompt)
+        matrix = workflow_node("8", "SceneMatrix", [320, 0], ("scene_prompt",))
+        matrix["widgets_values"] = []
+        matrix["properties"]["scene_matrix_json"] = json.dumps({"version": 1, "sets": [
+            {"row_id": "preset", "name": "preset", "path_label": "preset", "row_kind": "preset", "preset_id": "one"},
+        ]})
+        workflow["nodes"].append(matrix)
+        saved_prompt, saved = self.nodes._metadata_for_save_mode(
+            prompt, {"workflow": workflow}, "9", self.nodes.SAVE_METADATA_WORKFLOW,
+            {"run_handle": self.run_handle, "source_node_ids": ["1"]}, True,
+        )
+        self.assertEqual(saved_prompt, prompt)
+        nodes = {node["id"]: node for node in saved["workflow"]["nodes"]}
+        self.assertEqual(nodes[8]["type"], "ScenePrompterMerge")
+        self.assertFalse(any(node["type"] == "ScenePresetReference" for node in nodes.values()))
+        self.assertEqual(sum(node["type"] == "ScenePrompter" for node in nodes.values()), 2)
 
 
 if __name__ == "__main__":

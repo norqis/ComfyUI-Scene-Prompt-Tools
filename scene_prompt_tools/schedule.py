@@ -13,7 +13,9 @@ import hashlib
 import json
 
 from . import plan as _old
-from .variables import inherit_variable_scope, merged_variable_scope, queued_variable_scope, variable_scope, without_variable_scope
+from .variables import (attach_variable_scope, finish_matrix_variable_scope, inherit_variable_scope,
+                        merged_variable_scope, project_queue_scope, queue_variable_scope,
+                        update_route_scopes, variable_scope, without_variable_scope)
 
 
 ScenePlan = _old.ScenePlan
@@ -69,6 +71,14 @@ class ScheduleUnit(dict):
             data["left"].has_count_hold or data["right"].has_count_hold if kind in {"product", "row_product"} else
             data["unit"].has_count_hold if "unit" in data else False)
         self.digest = _fingerprint(data)
+        if kind == "sequence":
+            self.has_variable_routes = data["plan"].has_variable_routes
+        elif kind in {"alternate", "random_choice"}:
+            self.has_variable_routes = any(plan.has_variable_routes for plan in data["inputs"])
+        elif kind in {"product", "row_product"}:
+            self.has_variable_routes = data["left"].has_variable_routes or data["right"].has_variable_routes
+        else:
+            self.has_variable_routes = "unit" in data and data["unit"].has_variable_routes
 
     @property
     def count_policy(self):
@@ -129,14 +139,25 @@ def _fingerprint(value):
     return "scene-prompt:v7:" + hashlib.blake2b(payload.encode("utf-8"), digest_size=16).hexdigest()
 
 
-def _unit(kind, **values):
+def _unit(kind, *, route_from=None, **values):
     if kind in {"matrix_map", "matrix_rows"}:
         values["matrix_rows"] = _clone_matrix_rows(values["matrix_rows"])
     elif kind == "map":
         values["operations"] = [_clone_operation(operation) for operation in values["operations"]]
     data = {"kind": kind, **values}
     data["stats"] = _unit_stats(data)
-    return ScheduleUnit(data)
+    unit = ScheduleUnit(data)
+    if route_from is not None and (route_path := getattr(route_from, "_route_path", ())):
+        unit._route_path = route_path
+        unit.has_variable_routes = True
+    return unit
+
+
+def _tag_route(unit, label):
+    tagged = copy.copy(unit)
+    tagged._route_path = (label, *getattr(unit, "_route_path", ()))
+    tagged.has_variable_routes = True
+    return tagged
 
 
 def _unit_stats(unit):
@@ -170,7 +191,7 @@ def _unit_stats(unit):
         factor = _old._require_int(unit["factor"], "生成回数", 0, MAX_SAFE_INTEGER)
         child = unit["unit"]
         stats = child["stats"]
-        projection = child.count_policy[0 if factor == 0 else 2]
+        projection = child.count_policy[0 if factor == 0 and not unit.get("free_only") else 2]
         if any(value is None for value in projection) and factor != 1:
             raise ScenePlanError("Scene Prompt Random Route の各経路のCount適用後の生成件数が一致しません。")
         values = tuple(stats[key] for key in _POLICY_KEYS) if factor == 1 else projection if factor == 0 else tuple(
@@ -258,7 +279,7 @@ def _unit_policy(unit):
         return child[0], _policy_sub(total, child[0]), _POLICY_ZERO
     if kind == "count_scale":
         if unit["factor"] == 0:
-            return child[0], _POLICY_ZERO, _POLICY_ZERO
+            return (_POLICY_ZERO, _POLICY_ZERO, child[2]) if unit.get("free_only") else (child[0], _POLICY_ZERO, _POLICY_ZERO)
         free = tuple(None if value is None else value * unit["factor"] for value in child[2])
         return child[0], child[1], free
     if kind in {"repeat", "repeat_each", "matrix_map", "matrix_rows", "row_repeat"}:
@@ -297,6 +318,7 @@ def _plan(units, sources=None, boundary=False, guards=(), *, scope_from=None):
     })
     data.depth = depth
     data.has_count_hold = any(unit.has_count_hold for unit in units)
+    data.has_variable_routes = any(unit.has_variable_routes for unit in units)
     data.batch_prefix = []
     data.row_prefix = []
     batches = rows = 0
@@ -359,7 +381,9 @@ def _validate_unit(value, depth, ancestors):
     kind = value.get("kind")
     if kind not in UNIT_KEYS:
         raise ScenePlanError("Scene Prompt schedule unit kind is invalid.")
-    optional = {"seed_id"} if kind == "random_choice" and "seed_id" in value else set()
+    optional = ({"seed_id"} if kind == "random_choice" and "seed_id" in value else
+                {"block_sizes"} if kind == "alternate" and "block_sizes" in value else
+                {"free_only"} if kind == "count_scale" and "free_only" in value else set())
     _old._require_exact_keys(value, {"kind", "stats"} | UNIT_KEYS[kind] | optional, "Scene Prompt schedule unit")
     _validate_stats(value["stats"])
     if id(value) in ancestors:
@@ -374,6 +398,11 @@ def _validate_unit(value, depth, ancestors):
         if not isinstance(data["inputs"], list) or not data["inputs"]:
             raise ScenePlanError("Scene Prompt alternate inputs are invalid.")
         data["block_size"] = _old._require_int(data["block_size"], "Scene Prompt alternate block size", 1, MAX_SAFE_INTEGER)
+        if "block_sizes" in data:
+            if not isinstance(data["block_sizes"], list) or len(data["block_sizes"]) != len(data["inputs"]):
+                raise ScenePlanError("Scene Prompt alternate block sizes are invalid.")
+            data["block_sizes"] = [_old._require_int(block, "Scene Prompt alternate block size", 1, MAX_SAFE_INTEGER)
+                                   for block in data["block_sizes"]]
         data["inputs"] = [_validate_plan(plan, depth + 1, ancestors) for plan in data["inputs"]]
     elif kind == "random_choice":
         _old._require_string(data["gate_id"], "Scene Prompt Random Route ID", allow_empty=False)
@@ -399,6 +428,8 @@ def _validate_unit(value, depth, ancestors):
         data["unit"] = _validate_unit(data["unit"], depth + 1, ancestors)
     else:
         data["unit"] = _validate_unit(data["unit"], depth + 1, ancestors)
+        if "free_only" in data and (type(data["free_only"]) is not bool or data["factor"] != 0):
+            raise ScenePlanError("Scene Prompt Count projection is invalid.")
     ancestors.remove(id(value))
     if kind == "row_product" and any(_contains_composite(child) for side in ("left", "right") for child in data[side]["units"]):
         raise ScenePlanError("A row product requires contiguous Scene Prompt rows.")
@@ -525,11 +556,11 @@ def _clone_operation(operation):
 
 def _map_unit(unit, operation):
     if unit["kind"] in {"count_fixed", "count_hold"}:
-        return _unit(unit["kind"], unit=_map_unit(unit["unit"], operation))
+        return _unit(unit["kind"], route_from=unit, unit=_map_unit(unit["unit"], operation))
     if unit["kind"] == "run" and operation["kind"] != "model_prompt_add":
-        return _unit("run", row=_apply_operation(unit["row"], operation), count=unit["count"])
+        return _unit("run", route_from=unit, row=_apply_operation(unit["row"], operation), count=unit["count"])
     if unit["kind"] == "map":
-        return _unit("map", unit=unit["unit"], operations=[*unit["operations"], operation])
+        return _unit("map", route_from=unit, unit=unit["unit"], operations=[*unit["operations"], operation])
     return _unit("map", unit=unit, operations=[operation])
 
 
@@ -702,13 +733,13 @@ def _repeat(unit, factor):
     if factor == 1:
         return unit
     if unit["kind"] == "run":
-        return _unit("run", row=unit["row"], count=_safe(unit["count"] * factor))
+        return _unit("run", route_from=unit, row=unit["row"], count=_safe(unit["count"] * factor))
     if not _contains_composite(unit) and unit["kind"] != "count_fixed":
         if unit["kind"] == "row_repeat":
-            return _unit("row_repeat", unit=unit["unit"], factor=_safe(unit["factor"] * factor))
+            return _unit("row_repeat", route_from=unit, unit=unit["unit"], factor=_safe(unit["factor"] * factor))
         return _unit("row_repeat", unit=unit, factor=factor)
     if unit["kind"] == "repeat":
-        return _unit("repeat", unit=unit["unit"], factor=_safe(unit["factor"] * factor))
+        return _unit("repeat", route_from=unit, unit=unit["unit"], factor=_safe(unit["factor"] * factor))
     return _unit("repeat", unit=unit, factor=factor)
 
 
@@ -744,7 +775,7 @@ def multiply_count(plan, factor, enable_downstream_count=True):
             elif amount > 0 and unit["kind"] == "count_fixed":
                 units.append(unit)
             elif amount == 0 and unit["kind"] == "count_fixed":
-                units.append(_unit("count_fixed", unit=_repeat(unit["unit"], 0)))
+                units.append(_unit("count_fixed", route_from=unit, unit=_repeat(unit["unit"], 0)))
             else:
                 units.append(_repeat(unit, amount))
     if not enable_downstream_count and not all_strict:
@@ -777,8 +808,8 @@ def merge(left, right):
     boundary = first["contains_queue_boundary"] or second["contains_queue_boundary"]
     if not first["stats"]["row_count"] or not second["stats"]["row_count"]:
         return mark_prompt_whole(_plan([], boundary=boundary))
-    a = _unwrap_run(first["units"][0]) if len(first["units"]) == 1 else None
-    b = _unwrap_run(second["units"][0]) if len(second["units"]) == 1 else None
+    a = _unwrap_run(first["units"][0]) if len(first["units"]) == 1 and not first.has_variable_routes else None
+    b = _unwrap_run(second["units"][0]) if len(second["units"]) == 1 and not second.has_variable_routes else None
     if a is not None and b is not None:
         result = _unit("run", row=_old.merge_rows(a["row"], b["row"]), count=_safe(a["count"] * b["count"]))
         # A held scalar row protects every event in this scalar product.
@@ -824,7 +855,7 @@ def _validate_queue_controls(order_mode, alternate_block_size, input_repeats_jso
     return order_mode, block, downstream_count_mode
 
 
-def queue(values, *, order_mode="input_order", alternate_block_size=1, input_repeats_json="{}", downstream_count_mode="multiply", queue_boundary=True, _locked=None):
+def queue(values, *, order_mode="input_order", alternate_block_size=1, input_repeats_json="{}", downstream_count_mode="multiply", queue_boundary=True, _locked=None, _binding_origin=None):
     mode, block, count_mode = _validate_queue_controls(order_mode, alternate_block_size, input_repeats_json, downstream_count_mode)
     slots = [(index, normalize_plan(value)) for index, value in enumerate(values, start=1) if value is not None]
     zero_guards = [plan["random_guards"][-1] for _, plan in slots if _inert_random_arm(plan)]
@@ -836,6 +867,22 @@ def queue(values, *, order_mode="input_order", alternate_block_size=1, input_rep
         missing = [str(index + 1) for index, weight in enumerate(gate["weights"]) if weight]
         raise ScenePlanError(f"Scene Prompt Random Route Input {gate['gate_id']} の出力{', '.join(missing)}が合流OutputまたはQueueに接続されていません。")
     guarded = [(index, plan) for index, plan in slots if plan["random_guards"]]
+    def scoped_slots(slots, locked=None):
+        scope = (_binding_origin if _binding_origin is not None else
+                 queue_variable_scope([plan for _, plan in slots], mode, block, count_mode, queue_boundary, locked=locked))
+        if scope is None:
+            return slots, scope
+        routed = []
+        arm = 0
+        for index, plan in slots:
+            if plan["random_guards"] or plan["stats"]["total_batches"]:
+                label = scope.marker, index - 1 if _binding_origin is not None else arm
+                plan = _plan((_tag_route(unit, label) for unit in plan["units"]), plan["sources"],
+                             plan["contains_queue_boundary"], plan["random_guards"])
+                arm += 1
+            routed.append((index, plan))
+        return routed, scope
+
     if guarded:
         if len(guarded) != len(slots):
             raise ScenePlanError("Scene Prompt Random Route の合流OutputまたはQueueに無関係な入力を混ぜられません。")
@@ -846,6 +893,7 @@ def queue(values, *, order_mode="input_order", alternate_block_size=1, input_rep
                plan["random_guards"][-1].get("seed_id") != gate.get("seed_id") or
                plan["random_guards"][-1]["weights"] != gate["weights"] for _, plan in guarded):
             raise ScenePlanError("Scene Prompt Random Route の分岐を交差させず、同じOutputまたはQueueへ合流してください。")
+        guarded, scope = scoped_slots(guarded)
         inputs = [None] * 10
         for _, plan in guarded:
             arm = plan["random_guards"][-1]["arm_index"]
@@ -861,8 +909,9 @@ def queue(values, *, order_mode="input_order", alternate_block_size=1, input_rep
                      **({"seed_id": gate["seed_id"]} if "seed_id" in gate else {}))
         result = mark_prompt_whole(_plan([unit], boundary=queue_boundary or any(
             plan["contains_queue_boundary"] for _, plan in slots), guards=stack[:-1]))
-        return queued_variable_scope(result, [plan for _, plan in guarded], mode, block, count_mode, queue_boundary)
+        return attach_variable_scope(result, scope)
     locked = any(plan["contains_queue_boundary"] for _, plan in slots) if _locked is None else _locked
+    slots, scope = scoped_slots(slots, locked)
     sources = [{
         "index": index, "row_count": plan["stats"]["row_count"],
         "total_images": plan["stats"]["total_images"], "total_batches": plan["stats"]["total_batches"],
@@ -889,7 +938,7 @@ def queue(values, *, order_mode="input_order", alternate_block_size=1, input_rep
         if count_mode == "fixed":
             units = [_unit("count_fixed", unit=unit) for unit in units]
     result = mark_prompt_whole(_plan(units, sources, queue_boundary or locked))
-    return queued_variable_scope(result, [plan for _, plan in slots], mode, block, count_mode, queue_boundary, locked=locked)
+    return attach_variable_scope(result, scope)
 
 
 def _matrix_row(base, matrix_row):
@@ -923,14 +972,184 @@ def matrix_product(plan, matrix_rows, configured):
         fixed = unit["kind"] in {"count_fixed", "count_hold"}
         child = unit["unit"] if fixed else unit
         if child["kind"] == "run" and len(active) == 1:
-            derived = [_unit("run", row=_matrix_row(child["row"], matrix_row), count=child["count"]) for matrix_row in active]
+            derived = [_unit("run", route_from=child, row=_matrix_row(child["row"], matrix_row), count=child["count"]) for matrix_row in active]
         elif active:
             kind = "matrix_map" if _contains_composite(child) else "matrix_rows"
             derived = [_unit(kind, unit=child, matrix_rows=active)]
         else:
             derived = []
-        units.extend(_unit(unit["kind"], unit=item) if fixed else item for item in derived)
+        units.extend(_unit(unit["kind"], route_from=unit, unit=item) if fixed else item for item in derived)
     return _plan(units, boundary=source["contains_queue_boundary"], guards=source["random_guards"], scope_from=source if units else None)
+
+
+def has_split_variable_routes(plan):
+    return bool(variable_scope(plan) is not None and getattr(plan, "has_variable_routes", False))
+
+
+def matrix_for_routes(upstream, rows_for_route):
+    """Apply a Matrix's rows to ordered input events, resolving one RHS per scope.
+
+    Queue tags identify structural arm occurrences so alike values and
+    identical schedule digests cannot accidentally line up the wrong events.
+    """
+    source = normalize_plan(upstream)
+    scope = variable_scope(source)
+    rhs_by_scope, projections, updates = {}, {}, {}
+    event_major = any(_contains_composite(unit) for unit in source["units"])
+
+    def rhs(first, local_scope, path):
+        # The row graph receives a variable-only seed; its text never uses
+        # the left plan, so incoming plans sharing a scope can reuse the RHS.
+        if local_scope not in rhs_by_scope:
+            rhs_by_scope[local_scope] = normalize_plan(rows_for_route(first))
+        rows = rhs_by_scope[local_scope]
+        if path:
+            final_scope = variable_scope(finish_matrix_variable_scope(first, first, rows))
+            if final_scope is not local_scope:
+                updates[path] = final_scope
+        return rows
+
+    if not has_split_variable_routes(source):
+        rows = rhs(source, scope, ())
+        return finish_matrix_variable_scope(merge(source, rows), source, rows)
+
+    def project(local_scope, tag):
+        key = local_scope, tag
+        if key not in projections:
+            projections[key] = project_queue_scope(local_scope, *tag)
+        return projections[key]
+
+    def eligible(unit, policy):
+        return unit["stats"]["total_batches"] if policy is None else unit.count_policy[policy][0]
+
+    def product_policy(kind, other, policy):
+        if kind == "row_product" or policy is None:
+            return None
+        policies = _plan_policy(other)
+        if policies[0][0] == other["stats"]["total_batches"] and policy == 0:
+            return None
+        if (policy == 0 and not policies[0][0]) or (policy == 2 and policies[2][0] == other["stats"]["total_batches"]):
+            return policy
+        raise ScenePlanError("Scene Matrix のMergeの両側で、入力の一部だけに後続Countを適用できません。")
+
+    def compile_plan(plan, local_scope, path, before=(), policy=None):
+        units, widths = [], set()
+        for unit in plan["units"]:
+            result, width = compile_unit(unit, local_scope, path, before, policy)
+            if result is not None:
+                units.append(result)
+            if eligible(unit, policy):
+                widths.add(width)
+        return _plan(units, boundary=plan["contains_queue_boundary"]), _uniform_width(widths)
+
+    def compile_unit(unit, local_scope, path, before, policy):
+        total = eligible(unit, policy)
+        if not total:
+            return None, 0
+        route_path = getattr(unit, "_route_path", ())
+        if route_path:
+            for tag in route_path:
+                local_scope = project(local_scope, tag)
+            path = (*path, *route_path)
+            unit = _unit(unit["kind"], **{name: value for name, value in unit.items() if name not in {"kind", "stats"}})
+        kind = unit["kind"]
+        if not unit.has_variable_routes:
+            if total != unit["stats"]["total_batches"]:
+                unit = _unit("count_scale", unit=unit, factor=0, **({"free_only": True} if policy == 2 else {}))
+            for operation in reversed(before):
+                unit = operation(unit)
+            first = attach_variable_scope(_plan([unit]), local_scope)
+            rows = rhs(first, local_scope, path)
+            width = rows["stats"]["total_batches"]
+            if event_major and width:
+                result = _unit("product", left=without_variable_scope(first), right=without_variable_scope(rows))
+            else:
+                combined = merge(first, rows)
+                result = _unit("sequence", plan=without_variable_scope(combined)) if len(combined["units"]) != 1 else combined["units"][0]
+            width *= unit["stats"]["total_batches"]
+            width = width // total if width % total == 0 else None
+        elif kind == "sequence":
+            compiled, width = compile_plan(unit["plan"], local_scope, path, before, policy)
+            result = _unit(kind, plan=compiled)
+        elif kind in {"alternate", "random_choice"}:
+            if kind == "alternate" and policy is not None:
+                lengths = [(length, _plan_policy(branch)[policy][0]) for branch in unit["inputs"]
+                           if (length := branch["stats"]["total_batches"])]
+                if sum(bool(selected) for _, selected in lengths) > 1 and any(0 < selected < length for length, selected in lengths):
+                    raise ScenePlanError("Scene Matrix の交互Queueで、入力の一部だけに後続Countを適用できません。")
+            branches = [compile_plan(branch, local_scope, path, before, policy) for branch in unit["inputs"]]
+            inputs = [branch for branch, _ in branches]
+            width = _uniform_width({value for branch, value in branches if branch["stats"]["total_batches"]})
+            if kind == "alternate":
+                if any(value is None for _, value in branches):
+                    raise ScenePlanError("Scene Matrix の交互Queueの入力で、経路ごとの生成件数を対応できません。")
+                blocks = [_safe(block * max(1, value)) for block, (_, value) in zip(_alternate_blocks(unit), branches)]
+                # Same-width arms can keep the original wire shape.
+                result = (_unit(kind, inputs=inputs, block_size=blocks[0]) if len(set(blocks)) == 1 else
+                          _unit(kind, inputs=inputs, block_size=unit["block_size"], block_sizes=blocks))
+            else:
+                attrs = {key: unit[key] for key in ("gate_id", "weights", "selected_arm", "seed_id") if key in unit}
+                result = _unit(kind, inputs=inputs, **attrs)
+        elif kind == "map":
+            operations = unit["operations"]
+            result, width = compile_unit(unit["unit"], local_scope, path,
+                                         (*before, lambda child: _unit("map", unit=child, operations=operations)), policy)
+        elif kind in {"matrix_map", "matrix_rows", "repeat_each", "row_repeat"}:
+            values = {key: unit[key] for key in ("matrix_rows", "factor") if key in unit}
+            multiple = len(values["matrix_rows"]) if "matrix_rows" in values else values["factor"]
+            result, width = compile_unit(unit["unit"], local_scope, path,
+                                         (*before, lambda child: _unit(kind, unit=child, **values)), policy)
+            if width is not None:
+                width //= multiple
+        elif kind == "count_scale":
+            factor, child = unit["factor"], unit["unit"]
+            if factor == 0:
+                result, width = compile_unit(child, local_scope, path, before, 2 if unit.get("free_only") else 0)
+            else:
+                result, width = compile_unit(child, local_scope, path, before, policy)
+                if factor > 1 and policy != 0:
+                    free, additional_width = compile_unit(child, local_scope, path, before, 2)
+                    if free is not None:
+                        units = [source_unit for source_unit in (result, _unit("repeat", unit=free, factor=factor - 1))
+                                 if source_unit is not None]
+                        if result is not None:
+                            width = _uniform_width({width, additional_width})
+                        else:
+                            width = additional_width
+                        result = _unit("sequence", plan=_plan(units))
+        elif kind in {"count_fixed", "count_hold", "repeat"}:
+            values = {"factor": unit["factor"]} if "factor" in unit else {}
+            result, width = compile_unit(unit["unit"], local_scope, path, before, None if kind == "count_hold" else policy)
+            if result is not None:
+                result = _unit(kind, unit=result, **values)
+        elif kind in {"product", "row_product"} and not unit["right"].has_variable_routes:
+            other = unit["right"]
+            result_plan, width = compile_plan(unit["left"], local_scope, path,
+                                              (*before, lambda child: _unit(kind, left=_plan([child]), right=other)),
+                                              product_policy(kind, other, policy))
+            result = _unit("sequence", plan=result_plan)
+            if width is not None:
+                width //= other["stats"]["total_batches"]
+        elif (kind in {"product", "row_product"} and not unit["left"].has_variable_routes
+              and unit["left"]["stats"]["total_batches"] == 1):
+            other = unit["left"]
+            result_plan, width = compile_plan(unit["right"], local_scope, path,
+                                              (*before, lambda child: _unit(kind, left=other, right=_plan([child]))),
+                                              product_policy(kind, other, policy))
+            result = _unit("sequence", plan=result_plan)
+        else:
+            raise ScenePlanError("Scene Matrix の複数経路の変数を、このMergeの結果から参照できません。")
+        if result is not None:
+            for tag in reversed(route_path):
+                result = _tag_route(result, tag)
+        return result, width
+
+    compiled, _ = compile_plan(source, scope, ())
+    return attach_variable_scope(mark_prompt_whole(compiled), update_route_scopes(scope, updates))
+
+
+def _uniform_width(values):
+    return next(iter(values)) if len(values) == 1 else None if values else 0
 
 
 def random_route(plan, weights, gate_id, *, preserve_join=False, seed_id=None):
@@ -1011,17 +1230,17 @@ def _prefix_unit_policy_uncached(unit, end, seed=0, memo=None):
         return _prefix_plan_policy(unit["inputs"][arm], end, seed, memo=memo)
     if kind == "alternate":
         lengths = [plan["stats"]["total_batches"] for plan in unit["inputs"]]
-        block = unit["block_size"]
-        lower, upper = 0, (max(lengths, default=0) + block - 1) // block
+        blocks = _alternate_blocks(unit)
+        lower, upper = 0, max(((length + block - 1) // block for length, block in zip(lengths, blocks)), default=0)
         while lower < upper:
             middle = (lower + upper + 1) // 2
-            if sum(min(length, block * middle) for length in lengths) <= end:
+            if _alternate_before(lengths, blocks, middle) <= end:
                 lower = middle
             else:
                 upper = middle - 1
-        remaining = end - sum(min(length, block * lower) for length in lengths)
+        remaining = end - _alternate_before(lengths, blocks, lower)
         result = [0, 0, 0]
-        for plan, length in zip(unit["inputs"], lengths):
+        for plan, length, block in zip(unit["inputs"], lengths, blocks):
             start = min(length, block * lower)
             within = min(remaining, block, length - start)
             result = [a + b for a, b in zip(result, _prefix_plan_policy(plan, start + within, seed, memo=memo))]
@@ -1045,7 +1264,7 @@ def _prefix_unit_policy_uncached(unit, end, seed=0, memo=None):
         return tuple(result)
     if kind == "count_scale":
         if unit["factor"] == 0:
-            return end, 0, 0
+            return (0, 0, end) if unit.get("free_only") else (end, 0, 0)
         first = min(end, unit["unit"]["stats"]["total_batches"])
         strict, legacy, free = _prefix_unit_policy(unit["unit"], first, seed, memo=memo)
         return strict, legacy, free + end - first
@@ -1102,6 +1321,14 @@ def _select_unit(unit, index, seed=0, memo=None, model_mode=None):
     return dict(memo[key])
 
 
+def _alternate_blocks(unit):
+    return unit.get("block_sizes") or (unit["block_size"],) * len(unit["inputs"])
+
+
+def _alternate_before(lengths, blocks, round_index):
+    return sum(min(length, block * round_index) for length, block in zip(lengths, blocks))
+
+
 def _select_unit_uncached(unit, index, seed=0, memo=None, model_mode=None):
     kind = unit["kind"]
     if kind == "run":
@@ -1126,8 +1353,8 @@ def _select_unit_uncached(unit, index, seed=0, memo=None, model_mode=None):
         factor = unit["factor"]
         cycle, projection = 0, "original"
         if factor == 0:
-            projection = "strict"
-            local = _eligible_index(child, index, 0, seed, memo=memo)
+            projection = "free" if unit.get("free_only") else "strict"
+            local = _eligible_index(child, index, 2 if unit.get("free_only") else 0, seed, memo=memo)
         elif index < original:
             local = index
         else:
@@ -1161,19 +1388,19 @@ def _select_unit_uncached(unit, index, seed=0, memo=None, model_mode=None):
         return item
     if kind == "alternate":
         lengths = [plan["stats"]["total_batches"] for plan in unit["inputs"]]
-        block = unit["block_size"]
-        lower, upper = 0, (max(lengths) + block - 1) // block
+        blocks = _alternate_blocks(unit)
+        lower, upper = 0, max((length + block - 1) // block for length, block in zip(lengths, blocks))
         while lower < upper:
             middle = (lower + upper) // 2
-            before_next = sum(min(length, block * (middle + 1)) for length in lengths)
+            before_next = _alternate_before(lengths, blocks, middle + 1)
             if index < before_next:
                 upper = middle
             else:
                 lower = middle + 1
         round_index = lower
-        before = sum(min(length, block * round_index) for length in lengths)
+        before = _alternate_before(lengths, blocks, round_index)
         within = index - before
-        for socket, (plan, length) in enumerate(zip(unit["inputs"], lengths)):
+        for socket, (plan, length, block) in enumerate(zip(unit["inputs"], lengths, blocks)):
             amount = min(block, max(0, length - block * round_index))
             if within < amount:
                 local = block * round_index + within
@@ -1359,7 +1586,8 @@ def _prune_unit_uncached(unit, selected_sources, visible_sources, blocked=False,
     if kind == "sequence":
         return _unit("sequence", plan=_prune_plan(unit["plan"], selected_sources, visible_sources, blocked, selected_arms, memo=memo))
     if kind == "alternate":
-        return _unit("alternate", inputs=[_prune_plan(plan, selected_sources, visible_sources, blocked, selected_arms, memo=memo) for plan in unit["inputs"]], block_size=unit["block_size"])
+        return _unit("alternate", inputs=[_prune_plan(plan, selected_sources, visible_sources, blocked, selected_arms, memo=memo) for plan in unit["inputs"]],
+                     block_size=unit["block_size"], **({"block_sizes": unit["block_sizes"]} if "block_sizes" in unit else {}))
     if kind == "random_choice":
         arm = selected_arms.get(unit["gate_id"]) if selected_arms else None
         identity = {"seed_id": unit["seed_id"]} if "seed_id" in unit else {}
@@ -1380,7 +1608,7 @@ def _prune_unit_uncached(unit, selected_sources, visible_sources, blocked=False,
         return _unit("map", unit=child, operations=unit["operations"])
     child = _prune_unit(unit["unit"], selected_sources, visible_sources, blocked, selected_arms, memo=memo)
     if kind in {"repeat", "repeat_each", "count_scale", "row_repeat"}:
-        return _unit(kind, unit=child, factor=unit["factor"])
+        return _unit(kind, unit=child, factor=unit["factor"], **({"free_only": True} if unit.get("free_only") else {}))
     if kind in {"count_fixed", "count_hold"}:
         return _unit(kind, unit=child)
     if kind in {"matrix_map", "matrix_rows"}:
@@ -1426,10 +1654,10 @@ def _rank_unit(unit, path, memo=None):
         cycle, projection = marker[1:]
         child = unit["unit"]
         local = _rank_unit(child, path[1:], memo=memo)
-        policy = 0 if unit["factor"] == 0 else 2
+        policy = 0 if unit["factor"] == 0 and not unit.get("free_only") else 2
         if projection == "original" and cycle == 0 and unit["factor"] > 0:
             return local
-        expected = "strict" if unit["factor"] == 0 else "free"
+        expected = "strict" if policy == 0 else "free"
         if projection != expected or type(cycle) is not int or not (
                 cycle == 0 if unit["factor"] == 0 else 1 <= cycle < unit["factor"]):
             raise ScenePlanError("Selected Scene Prompt Count cycle no longer exists.")
@@ -1456,10 +1684,11 @@ def _rank_unit(unit, path, memo=None):
             raise ScenePlanError("Selected Scene Prompt socket no longer exists.")
         local = _rank_plan(unit["inputs"][socket], path[1:], memo=memo)
         lengths = [plan["stats"]["total_batches"] for plan in unit["inputs"]]
-        block = unit["block_size"]
-        round_index, offset = divmod(local, block)
-        before = sum(min(length, round_index * block) for length in lengths)
-        prior = sum(min(block, max(0, length - round_index * block)) for length in lengths[:socket])
+        blocks = _alternate_blocks(unit)
+        round_index, offset = divmod(local, blocks[socket])
+        before = _alternate_before(lengths, blocks, round_index)
+        prior = sum(min(block, max(0, length - round_index * block))
+                    for length, block in zip(lengths[:socket], blocks[:socket]))
         return before + prior + offset
     if kind == "random_choice" and marker[0] == "random_choice":
         arm = marker[2] if len(marker) == 3 and marker[1] == unit["gate_id"] else -1

@@ -183,7 +183,7 @@ export async function verifyPublicWidgetInputs(page) {
     assert.deepEqual(result.failedLinks, [], JSON.stringify(result));
     assert.deepEqual(result.before, [], JSON.stringify(result));
     assert.deepEqual(result.reloaded, [], JSON.stringify(result));
-    assert.equal(result.types, 28);
+    assert.equal(result.types, 29);
     assert(result.fieldNames.includes('ScenePrompter.model_mode'), 'exercise the Scene Prompt model selector through a Primitive COMBO link and reload');
     assert(result.fieldNames.includes('ScenePromptGate.enabled'), 'exercise the Gate toggle through a native PrimitiveBoolean link and reload');
     assert(result.fieldNames.includes('ScenePromptSetter.name'), 'exercise Setter name through a native STRING link and reload');
