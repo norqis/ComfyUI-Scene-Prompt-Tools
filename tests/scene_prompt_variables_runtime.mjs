@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createMatrixLine } from "../web/scene_prompt_state.js";
 
 export async function verifyScenePromptVariables(page) {
+    const replayTab = page.getByRole("tab", { name: /scene-variables/u });
     const build = async mode => page.evaluate(async ({ mode, matrixRow }) => {
         const app = window.app;
         app.graph.clear();
@@ -219,6 +220,10 @@ export async function verifyScenePromptVariables(page) {
         await run(matrix, matrixExpected, true);
     } finally {
         page.off("request", track);
+        if (await replayTab.count()) {
+            await replayTab.click({ button: "middle", modifiers: ["Shift"] });
+            await replayTab.waitFor({ state: "detached" });
+        }
         await page.evaluate(() => window.app.graph.clear());
     }
     console.log("real ComfyUI Setter/Getter: separate save socket, pass-through and saved outputs, nested branch isolation, OFF Gate, preflight before any /prompt, and expanded Matrix PNG replay");
