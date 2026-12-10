@@ -266,7 +266,10 @@ def _inline_reference(prompt, workflow, reference_id, preset, source_ids, state)
     filename_part = str(inputs.get("source_node_name") or reference.get("_meta", {}).get("title") or "Scene Preset Reference") if safe_control(prompt, inputs.get("filename_enabled", False)) else ""
     upstream = inputs.get("scene_prompt")
     upstream = list(upstream) if _link(upstream) else None
-    mapping = {node_id: allocate() for node_id in _preset_internal_ids(preset, retain_input=upstream is None)}
+    keep_connected_input = upstream is not None and state["retain_inputs"]
+    mapping = {node_id: allocate() for node_id in _preset_internal_ids(
+        preset, retain_input=upstream is None or keep_connected_input,
+    )}
     reference_source = source_ids.get(reference_id, reference_id)
     frozen = state["switch_values"]
     if reference_source in frozen:
@@ -274,7 +277,7 @@ def _inline_reference(prompt, workflow, reference_id, preset, source_ids, state)
     else:
         incoming = safe_control(prompt, inputs["switches"]) if "switches" in inputs else None
         vector = resolve_switches(incoming, inputs.get("switch_settings_json", "[]"), preset_switch_ids(nodes))
-    entry_targets = []
+    entry_targets = [(mapping[input_id], "scene_prompt")] if keep_connected_input else []
 
     for original_id, original in nodes.items():
         original_id = str(original_id)
@@ -297,8 +300,9 @@ def _inline_reference(prompt, workflow, reference_id, preset, source_ids, state)
             if not _link(value):
                 remapped[name] = value
             elif str(value[0]) == input_id and value[1] == 0:
-                entry_targets.append((mapping[original_id], name))
-                if upstream is not None:
+                if not keep_connected_input:
+                    entry_targets.append((mapping[original_id], name))
+                if upstream is not None and not keep_connected_input:
                     remapped[name] = list(upstream)
                 elif input_id in mapping:
                     remapped[name] = [mapping[input_id], 0]
@@ -306,6 +310,8 @@ def _inline_reference(prompt, workflow, reference_id, preset, source_ids, state)
                 remapped[name] = [mapping[str(value[0])], value[1]]
         if copied.get("class_type") == PRESET_INPUT:
             remapped["switch_values"] = copy.deepcopy(vector)
+            if keep_connected_input:
+                remapped["scene_prompt"] = list(upstream)
         if copied.get("class_type") == "ScenePromptRandomRoute":
             remapped.pop("source_node_id", None)
             remapped["seed_source_id"] = f"{reference_source}/{remapped.get('seed_source_id') or original_id}"
@@ -328,10 +334,15 @@ def _inline_reference(prompt, workflow, reference_id, preset, source_ids, state)
     workflow["nodes"] = [node for node in outer_nodes if str(node.get("id")) != reference_id]
     copied_workflow_nodes = _clone_preset_workflow_nodes(preset, mapping, workflow_reference, reference_source, filename_part,
                                                         inputs.get("source_node_name", ""))
+    kept_input_slot = None
     if input_id in mapping:
         for copied_node in copied_workflow_nodes:
             if str(copied_node["id"]) == mapping[input_id]:
                 copied_node.setdefault("properties", {})["scene_switch_values"] = copy.deepcopy(vector)
+                if keep_connected_input:
+                    kept_input_slot = _input_slot(copied_node, "scene_prompt")
+                    copied_node["inputs"][kept_input_slot]["type"] = "SCENE_PROMPT"
+                break
     workflow["nodes"].extend(copied_workflow_nodes)
     state["inserted"].update(mapping.values())
     templates = _workflow_template_index(_workflow_nodes(preset))
@@ -339,6 +350,8 @@ def _inline_reference(prompt, workflow, reference_id, preset, source_ids, state)
         if original_id not in nodes and templates[original_id].get("type") == PRESET_REFERENCE:
             state["display_only_references"].add(copied_id)
     physical_entries, physical_output = _preset_physical_boundaries(preset, mapping, input_id, _output_id)
+    if kept_input_slot is not None:
+        physical_entries = [(mapping[input_id], kept_input_slot)]
     state["references"][reference_id] = {
         "entry_targets": entry_targets,
         "output": output,
@@ -346,7 +359,8 @@ def _inline_reference(prompt, workflow, reference_id, preset, source_ids, state)
         "physical_output": physical_output,
     }
     state["physical_links"].extend(edge for edge in _preset_internal_links(preset, mapping)
-                                  if not (upstream is not None and input_id in mapping and str(edge[0]) == mapping[input_id] and edge[1] == 0))
+                                  if not (upstream is not None and not keep_connected_input and input_id in mapping
+                                          and str(edge[0]) == mapping[input_id] and edge[1] == 0))
     state["references"][reference_id]["scene_input_slot"] = next((index for index, slot in enumerate(workflow_reference.get("inputs", [])) if slot.get("name") == "scene_prompt"), None)
     _unregister_consumers(state["consumers"], reference_id, reference)
     _replace_reference_links(prompt, reference_id, output, state["consumers"])
@@ -852,7 +866,7 @@ def _inline_matrix_presets(prompt, workflow, node_id, source_ids, state, preset_
     return True
 
 
-def expand_preset_references(prompt, workflow, preset_snapshots, expand_workflow_references=False):
+def expand_preset_references(prompt, workflow, preset_snapshots, expand_workflow_references=False, *, retain_inputs=False):
     """Return an expanded prompt/workflow plus source-id aliases for path slicing."""
     if not isinstance(prompt, dict):
         raise ValueError("Scene Save Image の prompt が不正です。")
@@ -865,6 +879,7 @@ def expand_preset_references(prompt, workflow, preset_snapshots, expand_workflow
     for node_id, node in expanded_prompt.items():
         _register_consumers(consumers, node_id, node)
     state = {"inserted": set(), "references": {}, "physical_links": [], "display_only_references": set(),
+             "retain_inputs": retain_inputs,
              "switch_values": preset_snapshots.get("__switch_values__", {}),
              "allocate": _new_node_ids(expanded_prompt, expanded_workflow),
              "consumers": consumers, "pending": list(expanded_prompt)}

@@ -225,7 +225,7 @@ class PresetSwitchTests(unittest.TestCase):
                 self.switches.switch_binding(invalid)
         result = self.switches.ScenePromptMakeSwitch().build(switch_values_json=json.dumps([False, True] + [False]*8), switch_ids_json='["__proto__","constructor"]')[0]
         self.assertEqual(result["by_id"], {"__proto__": False, "constructor": True})
-        self.assertEqual(list(self.module.ScenePresetInput.INPUT_TYPES()["optional"]), ["switch_names_json", "switch_values", "switch_ids_json", "scene_variables"])
+        self.assertEqual(list(self.module.ScenePresetInput.INPUT_TYPES()["optional"]), ["switch_names_json", "switch_values", "switch_ids_json", "scene_variables", "scene_prompt"])
         self.assertEqual(list(self.switches.ScenePromptMakeSwitch.INPUT_TYPES()["optional"]), ["switch_names_json", "switch_values_json", "switch_ids_json"])
 
     def test_unknown_id_survives_snapshot_png_and_target_slot_eight(self):
@@ -480,16 +480,16 @@ class PresetSwitchTests(unittest.TestCase):
         self.assertEqual(copied_switch["mode"], 4)
         self.assertTrue(any(str(edge[1]) == input_id and edge[2] == 4 and edge[3] == copied_switch["id"] for edge in workflow["links"]))
 
-    def test_execution_path_png_contracts_scene_switch_and_long_chain_visits_each_once(self):
+    def test_execution_path_png_keeps_scene_switch_and_long_chain_visits_each_once(self):
         module_nodes = sys.modules[f"{self.module.__package__}.nodes"]
         graph = {"1": node("ScenePrompter"), "2": node("ScenePrompter"),
                  "3": node("ComfySwitchNode", switch=True, on_true=["1", 0], on_false=["2", 0]),
                  "4": node("ScenePrompterExpand", scene_prompt=["3", 0])}
-        contracted, selected, replacements = module_nodes._contract_superseded_model_sources(graph, ["1", "4"])
-        self.assertEqual(contracted["4"]["inputs"]["scene_prompt"], ["1", 0])
-        retained = module_nodes._selected_ancestor_ids(contracted, "4", {}, selected)
-        sliced = module_nodes._slice_prompt_to_ids(contracted, retained)
-        self.assertEqual(set(sliced), {"1", "4"})
+        retained = module_nodes._selected_ancestor_ids(graph, "4", {}, {"1", "4"})
+        sliced = module_nodes._slice_prompt_to_ids(graph, retained)
+        self.assertEqual(set(sliced), {"1", "3", "4"})
+        self.assertEqual(sliced["3"]["inputs"], {"switch": True, "on_true": ["1", 0]})
+        self.assertEqual(sliced["4"]["inputs"]["scene_prompt"], ["3", 0])
         # Reverse insertion forces the first traversal to encounter the whole
         # chain; operation-local memo must share that work with every suffix.
         chain = {str(index): node("ComfySwitchNode", switch=True,
@@ -497,10 +497,9 @@ class PresetSwitchTests(unittest.TestCase):
                  for index in range(2199, 999, -1)}
         chain.update({"1": graph["1"], "2": graph["2"], "4": node("ScenePrompterExpand", scene_prompt=["2199", 0])})
         with mock.patch.object(module_nodes, "selected_switch_input", wraps=module_nodes.selected_switch_input) as choose:
-            _, _, replacements = module_nodes._contract_superseded_model_sources(chain, ["1", "4"])
+            retained = module_nodes._selected_ancestor_ids(chain, "4", {}, {"1", "4"})
         self.assertEqual(choose.call_count, 1200)
-        self.assertEqual(len(replacements), 1200)
-        self.assertTrue(all(value == ["1", 0] for value in replacements.values()))
+        self.assertEqual(retained, set(chain) - {"2"})
 
     def test_validation_preserves_callback_and_boolean_count_links_and_outer_boolean_strings(self):
         nodes = switched_nodes()
@@ -559,7 +558,7 @@ class PresetSwitchTests(unittest.TestCase):
                 if isinstance(value, list) and len(value) == 2 and isinstance(value[0], str):
                     self.assertIn(value[0], expanded)
 
-    def test_empty_input_scene_identity_png_is_replayable_without_contracting_other_switches(self):
+    def test_empty_input_scene_identity_png_is_replayable_with_selected_switch(self):
         module_nodes = sys.modules[f"{self.module.__package__}.nodes"]
         graph = {"1": node("ScenePresetInput", switch_values={"values": [False] * 10}),
                  "2": basic_nodes()["2"],
@@ -567,13 +566,11 @@ class PresetSwitchTests(unittest.TestCase):
                  "4": node("ScenePrompterExpand", scene_prompt=["3", 0]),
                  "8": node("ComfySwitchNode", switch=["1", 1], on_false=["1", 2], on_true=["1", 3]),
                  "9": node("ComfySwitchNode", switch=False, on_false=["1", 0], on_true=["2", 0])}
-        contracted, selected, replacements = module_nodes._contract_superseded_model_sources(graph, ["4"])
-        self.assertEqual(replacements, {"3": ["1", 0]})
-        self.assertEqual(contracted["4"]["inputs"]["scene_prompt"], ["1", 0])
-        included = module_nodes._selected_ancestor_ids(contracted, "4", {}, selected)
-        replay = module_nodes._slice_prompt_to_ids(contracted, included)
-        self.assertEqual(set(replay), {"1", "4"})
-        self.assertEqual(self.module._scene_node_value(replay, "1", {}, set())[0]["stats"]["total_images"], 1)
+        included = module_nodes._selected_ancestor_ids(graph, "4", {}, {"4"})
+        replay = module_nodes._slice_prompt_to_ids(graph, included)
+        self.assertEqual(set(replay), {"1", "3", "4"})
+        self.assertEqual(replay["4"]["inputs"]["scene_prompt"], ["3", 0])
+        self.assertEqual(self.module._scene_node_value(replay, "3", {}, set())["stats"]["total_images"], 1)
 
     def test_saved_input_binding_never_overrides_new_reference_mapping(self):
         choice = self.preset("replayed", switched_nodes())
@@ -615,14 +612,14 @@ class PresetSwitchTests(unittest.TestCase):
                  "21": node("ImageFixture", model=["30", 0]), "22": node("ImageFixture", model=["30", 0]),
                  "30": node("ComfySwitchNode", switch=False, on_false=["31", 0], on_true=["32", 0]),
                  "31": node("ModelFixture"), "32": node("ModelFixture")}
-        contracted, selected, replacements = module_nodes._contract_superseded_model_sources(graph, ["1", "8", "9"], output_node_id="10")
-        self.assertEqual(replacements, {"6": ["1", 0], "20": ["22", 0], "30": ["31", 0]})
-        replay = module_nodes._slice_prompt_to_ids(contracted, module_nodes._selected_ancestor_ids(contracted, "10", {}, selected))
-        self.assertEqual(replay["8"]["inputs"], {"scene_prompt1": ["1", 0]})
+        replay = module_nodes._slice_prompt_to_ids(graph, module_nodes._selected_ancestor_ids(graph, "10", {}, {"1", "8", "9"}))
+        self.assertEqual(replay["8"]["inputs"], {"scene_prompt1": ["6", 0]})
         self.assertNotIn("7", replay)
-        self.assertEqual(replay["10"]["inputs"]["images"], ["22", 0])
-        self.assertEqual(replay["22"]["inputs"]["model"], ["31", 0])
-        self.assertTrue({"20", "21", "30", "32"}.isdisjoint(replay))
+        self.assertEqual(replay["10"]["inputs"]["images"], ["20", 0])
+        self.assertEqual(replay["22"]["inputs"]["model"], ["30", 0])
+        self.assertEqual(replay["20"]["inputs"], {"switch": True, "on_true": ["22", 0]})
+        self.assertEqual(replay["30"]["inputs"], {"switch": False, "on_false": ["31", 0]})
+        self.assertTrue({"21", "32"}.isdisjoint(replay))
         self.assertEqual(self.module._scene_node_value(replay, "8", {}, set())["stats"]["total_images"], 2)
 
     def test_independent_to_text_scene_consumer_keeps_its_selected_switch_path(self):
@@ -634,10 +631,9 @@ class PresetSwitchTests(unittest.TestCase):
                  "6": node("ScenePrompterExpand", scene_prompt=["1", 0]),
                  "7": node("ImageFixture", text=["5", 0]),
                  "8": node("SceneSaveImage", images=["7", 0], scene_info=["6", 2])}
-        contracted, selected, replacements = module_nodes._contract_superseded_model_sources(graph, ["1", "6"], ["3"], ["5"])
-        self.assertEqual(replacements, {"4": ["3", 0]})
-        replay = module_nodes._slice_prompt_to_ids(contracted, module_nodes._selected_ancestor_ids(contracted, "8", {}, selected))
-        self.assertEqual(replay["5"]["inputs"]["scene_prompt"], ["3", 0])
+        replay = module_nodes._slice_prompt_to_ids(graph, module_nodes._selected_ancestor_ids(graph, "8", {}, {"1", "3", "6"}))
+        self.assertEqual(replay["5"]["inputs"]["scene_prompt"], ["4", 0])
+        self.assertEqual(replay["4"]["inputs"], {"switch": True, "on_true": ["3", 0]})
         self.assertIn("3", replay)
 
     def test_saving_expanded_png_removes_replay_binding_and_preserves_names_and_original_png(self):

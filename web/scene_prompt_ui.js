@@ -7789,7 +7789,7 @@ function scenePromptStats(node, seen = new Set(), memo = new Map()) {
     if (isSceneSwitch(node) || isScenePromptGateNode(node) || nodeClassName(node) === "ScenePromptSetter" || nodeClassName(node) === "ScenePromptGetter") {
         return finish(upstreamStats || emptyScenePromptStats());
     }
-    if (isScenePresetInputNode(node)) return finish(sceneStatsSeed());
+    if (isScenePresetInputNode(node)) return finish(upstreamStats || sceneStatsSeed());
     if (upstreamStats?.hasCountHold)
         return finish(sceneScheduleForNode(node).stats);
     if (isScenePromptRandomRouteNode(node) || (upstream && sceneRandomRouteInNode(upstream) && !isScenePromptJoinNode(node))) {
@@ -8586,7 +8586,9 @@ function sceneScheduleForNode(node, seen = new Set(), outputSlot = 0) {
             : sceneScheduleForLinkedInput(node, "scene_prompt", new Set(seen)) || sceneSchedulePlan());
     }
     if (isScenePresetInputNode(node)) return finish(outputSlot === 0
-        ? sceneSchedulePlan([sceneScheduleRun({ parts: [], count: 1, row: emptyMatrixRow() })]) : sceneScheduleError("BooleanとswitchesはScene Promptではありません。"));
+        ? sceneScheduleForLinkedInput(node, "scene_prompt", new Set(seen))
+            || sceneSchedulePlan([sceneScheduleRun({ parts: [], count: 1, row: emptyMatrixRow() })])
+        : sceneScheduleError("BooleanとswitchesはScene Promptではありません。"));
     if (isScenePromptRandomRouteNode(node)) {
         if (!sceneRandomWeightsValid(node)) return finish(sceneScheduleError("ランダム分岐の確率の合計を100%にしてください。"));
         const weights = sceneRandomWeights(node);
@@ -9143,7 +9145,11 @@ function scenePromptPreviewEntries(node, limit = MATRIX_SECTION_VISIBLE_ROWS, se
         const source = scenePromptInputSource(node);
         return finish(source ? scenePromptPreviewEntries(source, maxEntries, new Set(seen), memo) : []);
     }
-    if (isScenePresetInputNode(node)) return finish([{ parts: [], count: 1, row: emptyMatrixRow() }]);
+    if (isScenePresetInputNode(node)) {
+        const source = scenePromptInputSource(node);
+        return finish(source ? scenePromptPreviewEntries(source, maxEntries, new Set(seen), memo)
+            : [{ parts: [], count: 1, row: emptyMatrixRow() }]);
+    }
 
     if (isScenePromptRandomRouteNode(node) || sceneRandomRouteInNode(scenePromptInputSource(node))) {
         return finish(sceneSchedulePrefix(sceneScheduleForNode(node), maxEntries));
@@ -13400,8 +13406,9 @@ function attachScenePresetInput(node) {
         };
         node.sceneSwitchLayoutInstalled = true;
     }
-    const visibleNames = new Set(linkedInput(node, "scene_variables")?.link != null ? ["scene_variables"] : []);
+    const visibleNames = new Set(["scene_variables", "scene_prompt"].filter(name => linkedInput(node, name)?.link != null));
     removeInternalInputSockets(node, { visibleNames, removeAllExceptVisible: true });
+    syncInputLinkTargetSlots(node);
     hideWidget(findWidget(node, "switch_ids_json"));
     hideWidget(findWidget(node, "switch_names_json"));
     hideWidget(findWidget(node, "switch_values"));

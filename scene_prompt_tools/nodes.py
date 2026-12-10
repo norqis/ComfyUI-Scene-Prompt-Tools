@@ -296,7 +296,7 @@ def _slice_prompt_to_ids(prompt, included_ids):
         if isinstance(inputs, dict):
             copied["inputs"] = {
                 name: value
-                for name, value in inputs.items()
+                for name, value in _execution_inputs(prompt, node).items()
                 if (source_id := _prompt_link_source(value, node_id, name)) is None or source_id in included_ids
             }
         saved[node_id] = copied
@@ -307,14 +307,6 @@ def _workflow_node_id(node):
     if not isinstance(node, dict) or "id" not in node:
         return None
     return str(node["id"])
-
-
-def _workflow_link_endpoint_ids(link):
-    if isinstance(link, (list, tuple)) and len(link) >= 4:
-        return str(link[1]), str(link[3])
-    if isinstance(link, dict) and "origin_id" in link and "target_id" in link:
-        return str(link["origin_id"]), str(link["target_id"])
-    return None
 
 
 def _workflow_link_id(link):
@@ -529,12 +521,20 @@ def _slice_workflow_for_output(
     if not isinstance(workflow_nodes, list):
         raise ValueError("Scene Save Image の生成経路を保存できません: workflow の nodes が不正です。")
 
+    excluded_switch_slots = {
+        (node_id, index)
+        for node in workflow_nodes
+        if (node_id := _workflow_node_id(node)) in ancestor_ids
+        and (switch := (prompt or {}).get(node_id, {})).get("class_type") == "ComfySwitchNode"
+        for index, slot in enumerate(node.get("inputs", []))
+        if slot.get("name") in {"on_false", "on_true"} and slot["name"] not in switch["inputs"]
+    }
     included_ids = set(ancestor_ids)
     if preserve_physical_ancestors:
         reverse_links = {}
         for link in workflow.get("links", []):
             parts = _workflow_link_parts(link)
-            if parts is not None:
+            if parts is not None and (parts[3], parts[4]) not in excluded_switch_slots:
                 reverse_links.setdefault(parts[3], []).append(parts[1])
         known_prompt_ids = set(physical_prompt_ids) if physical_prompt_ids is not None else set(ancestor_ids)
         pending = [(node_id, False) for node_id in included_ids]
@@ -578,9 +578,10 @@ def _slice_workflow_for_output(
     result["links"] = [
         copy.deepcopy(link)
         for link in workflow_links
-        if (endpoint_ids := _workflow_link_endpoint_ids(link)) is not None
-        and endpoint_ids[0] in included_ids
-        and endpoint_ids[1] in included_ids
+        if (parts := _workflow_link_parts(link)) is not None
+        and parts[1] in included_ids
+        and parts[3] in included_ids
+        and (parts[3], parts[4]) not in excluded_switch_slots
     ]
     link_ids = {_workflow_link_id(link) for link in result["links"]}
     _prune_workflow_node_links(result["nodes"], link_ids)
@@ -824,7 +825,6 @@ def _consumer_replay_items(prompt, save_id, scene_info):
                 if is_expand else _text_item_for_index(plan, requested_index, seed))
         result[node_id] = {
             "_plan_ref": plan, "row_index": item["row_index"], "repeat_index": item["repeat_index"],
-            "_model_links": item["row"].get("model_links"),
             "source_node_ids": [*item["row"].get("source_node_ids", []), *([node_id] if is_expand else [])],
             "seed": seed,
         }
@@ -862,66 +862,82 @@ def _apply_consumer_replay_values(prompt, workflow, items, full_prompt, source_a
     _remove_workflow_links(workflow, replaced_links)
 
 
-def _effective_model_source_ids(prompt, infos, source_aliases=None):
-    aliases = source_aliases or {}
-    models = {aliases.get(node_id, node_id): node_id for node_id, node in prompt.items()
-              if node.get("class_type") == "SceneApplyModel"}
-    effective = set()
-    for info in infos:
-        for source_id in reversed(_scene_source_id_list(info)):
-            node_id = models.get(source_id)
-            if node_id is None:
-                continue
-            if "_model_links" in info:
-                links = info["_model_links"]
-                inputs = prompt[node_id].get("inputs", {})
-                if links is None or any(
-                    not is_link(inputs.get(name))
-                    or [str(inputs[name][0]), inputs[name][1]] != links[name]
-                    for name in ("model", "clip", "vae")
-                ):
-                    continue
-            effective.add(node_id)
-            # Equal model links can occur on distinct shared branches. Keep
-            # each matching source so another consumer's model cannot win.
-            if "_model_links" not in info:
-                break
-    return effective
-
-
 def _selected_ancestor_ids(prompt, target_id, scene_info, selected_scene_ids=None):
     """Keep ordinary image ancestors, but only selected Scene-plan branches."""
     selected_scene_ids = _scene_source_ids(scene_info) if selected_scene_ids is None else selected_scene_ids
     included, visited = set(), set()
+    switch_inputs, switch_reaches_scene = {}, {}
+
+    def active_inputs(node_id, node):
+        if node.get("class_type") != "ComfySwitchNode":
+            return node.get("inputs", {})
+        if node_id not in switch_inputs:
+            switch_inputs[node_id] = _execution_inputs(prompt, node)
+        return switch_inputs[node_id]
+
+    def reaches_selected_scene(node_id):
+        # A core Switch passes through the selected Scene unchanged, so it
+        # has no source ID in the row. Check its chosen arm, including chains
+        # of Switches, before retaining it on a Scene Queue branch.
+        chain = set()
+        while node_id not in switch_reaches_scene and node_id not in chain:
+            node = prompt[node_id]
+            kind = node.get("class_type")
+            if kind != "ComfySwitchNode":
+                keep = kind not in SCENE_NODE_TYPES or kind == "ScenePresetInput" or node_id in selected_scene_ids
+                break
+            chain.add(node_id)
+            branches = [(name, value) for name, value in active_inputs(node_id, node).items()
+                        if name in {"on_false", "on_true"}]
+            if len(branches) != 1:
+                keep = True  # External Boolean provider cannot be evaluated here.
+                break
+            name, value = branches[0]
+            source_id = _prompt_link_source(value, node_id, name)
+            if source_id is None or source_id not in prompt:
+                keep = True  # The main traversal validates missing links.
+                break
+            node_id = source_id
+        else:
+            keep = switch_reaches_scene.get(node_id, True)
+        switch_reaches_scene.update(dict.fromkeys(chain, keep))
+        return keep
+
     pending = [(str(target_id), False, not selected_scene_ids)]
     while pending:
         node_id, scene_dependency, physical = pending.pop()
-        if (node_id, physical) in visited:
+        key = (node_id, scene_dependency, physical)
+        if key in visited:
             continue
         node = prompt.get(node_id)
         if not isinstance(node, dict):
             raise ValueError(f"Scene Save Image の生成経路を保存できません: ノード {node_id} の定義が不正です。")
         class_type = str(node.get("class_type") or "")
-        if class_type == "ComfySwitchNode" and scene_dependency and not physical:
-            continue
-        if not physical and class_type in SCENE_NODE_TYPES and class_type != "ScenePresetInput" and node_id not in selected_scene_ids:
-            continue
         inputs = node.get("inputs", {})
         if not isinstance(inputs, dict):
             raise ValueError(f"Scene Save Image の生成経路を保存できません: ノード {node_id} の inputs が不正です。")
+        if class_type == "ComfySwitchNode" and scene_dependency and not physical and not reaches_selected_scene(node_id):
+            continue
+        if not physical and class_type in SCENE_NODE_TYPES and class_type != "ScenePresetInput" and node_id not in selected_scene_ids:
+            continue
         included.add(node_id)
-        visited.add((node_id, physical))
+        visited.add(key)
         # A Getter's saved output can refer to an earlier plan than its input.
         # Keep the physical input chain needed to rebuild those variable bindings.
-        physical = physical or class_type in {"ComfySwitchNode", "ScenePromptGetter"} or (scene_dependency and class_type not in SCENE_NODE_TYPES)
-        for input_name, value in inputs.items():
+        physical = physical or class_type == "ScenePromptGetter" or (
+            scene_dependency and class_type not in SCENE_NODE_TYPES and class_type != "ComfySwitchNode"
+        )
+        for input_name, value in active_inputs(node_id, node).items():
             source_id = _prompt_link_source(value, node_id, input_name)
             if source_id is not None:
                 if source_id not in prompt:
                     raise ValueError(
                         f"Scene Save Image の生成経路を保存できません: ノード {node_id} の入力 {input_name} が存在しないノード {source_id} を参照しています。"
                     )
-                is_scene_input = (class_type in SCENE_NODE_TYPES or class_type == "ScenePromptToText") and input_name in _scene_prompt_input_names(node)
+                is_scene_input = (
+                    class_type in SCENE_NODE_TYPES or class_type == "ScenePromptToText"
+                    or (class_type == "ComfySwitchNode" and scene_dependency)
+                ) and input_name in _scene_prompt_input_names(node)
                 # A Matrix's synthetic Preset Input reconnects the selected upstream
                 # branch, not every branch visible from the Getter's raw row program.
                 through_physical = physical and not (class_type == "ScenePresetInput" and input_name == "scene_variables")
@@ -942,211 +958,8 @@ def _scene_prompt_input_names(node):
     if class_type == "ScenePromptSetter":
         return ("scene_prompt", "input_scene_prompt")
     if class_type == "ScenePresetInput":
-        return ("scene_variables",)
+        return ("scene_prompt", "scene_variables")
     return ("scene_prompt",)
-
-
-def _scene_prompt_input_links(prompt, node_id):
-    node = prompt.get(str(node_id)) if isinstance(prompt, dict) else None
-    inputs = node.get("inputs") if isinstance(node, dict) else None
-    if not isinstance(inputs, dict):
-        return ()
-    return tuple(
-        (name, source_id, value[1])
-        for name in _scene_prompt_input_names(node)
-        if (source_id := _prompt_link_source(inputs.get(name), str(node_id), name)) is not None
-        for value in (inputs[name],)
-    )
-
-
-def _contract_superseded_model_sources(prompt, selected_scene_ids, protected_source_ids=(), scene_consumer_ids=(), effective_model_ids=None, output_node_id=None):
-    """Keep the consumers' effective Apply Models while preserving Scene routes."""
-    selected_order = list(dict.fromkeys(str(node_id) for node_id in selected_scene_ids if str(node_id).strip()))
-    selected = set(selected_order) | set(protected_source_ids)
-    if not isinstance(prompt, dict):
-        return prompt, selected, {}
-
-    model_ids = [
-        node_id for node_id in selected_order
-        if isinstance(prompt.get(node_id), dict) and prompt[node_id].get("class_type") == "SceneApplyModel"
-    ]
-    effective = set(model_ids[-1:]) if effective_model_ids is None else set(effective_model_ids)
-    superseded = set(model_ids) - effective - set(protected_source_ids)
-
-    replacements = {}
-
-    # An execution-path PNG contracts selected switches. Removing just
-    # their other branch would leave core Switch's required input unconnected.
-    connected_switches, switch_choices, visited, pending = set(), {}, set(), [*selected, *scene_consumer_ids]
-    if output_node_id is not None:
-        pending.append(str(output_node_id))
-    while pending:
-        current_id = pending.pop()
-        if current_id in visited:
-            continue
-        visited.add(current_id)
-        current = prompt.get(current_id, {})
-        if current.get("class_type") in SCENE_NODE_TYPES and current.get("class_type") != "ScenePresetInput" and current_id not in selected and current_id not in scene_consumer_ids:
-            continue
-        inputs = _execution_inputs(prompt, current)
-        branches = [name for name in ("on_true", "on_false") if name in inputs]
-        if current.get("class_type") == "ComfySwitchNode" and len(branches) == 1:
-            connected_switches.add(current_id)
-            switch_choices[current_id] = inputs[branches[0]]
-        pending.extend(str(value[0]) for value in inputs.values() if is_link(value))
-    switch_outputs = {}
-    for node_id, node in prompt.items():
-        if node_id not in connected_switches or node_id in switch_outputs:
-            continue
-        current_id, path, seen = node_id, [], set()
-        output = None
-        while current_id not in seen:
-            if current_id in switch_outputs:
-                output = switch_outputs[current_id]
-                break
-            seen.add(current_id)
-            current = prompt.get(current_id, {})
-            if current.get("class_type") != "ComfySwitchNode":
-                break
-            path.append(current_id)
-            link = switch_choices.get(current_id)
-            if not is_link(link):
-                break
-            current_id = str(link[0])
-            source_type = prompt.get(current_id, {}).get("class_type")
-            if source_type == "ComfySwitchNode":
-                if link[1] != 0:
-                    break
-            elif current_id in selected or source_type == "ScenePresetInput" or source_type not in SCENE_NODE_TYPES:
-                output = list(link)
-                break
-        for switch_id in path:
-            switch_outputs[switch_id] = output
-    replacements.update({node_id: link for node_id, link in switch_outputs.items() if link is not None})
-
-    empty_models = set()
-
-    def upstream_link(node_id):
-        current_id, path, seen = node_id, [], set()
-        replacement = None
-        while current_id not in seen:
-            if current_id in replacements:
-                replacement = replacements[current_id]
-                break
-            seen.add(current_id)
-            path.append(current_id)
-            links = _scene_prompt_input_links(prompt, current_id)
-            if not links:
-                # A root Model contributes one empty Scene, even if its model
-                # is superseded. Dropping that unit changes Queue positions.
-                empty_models.add(current_id)
-                replacement = [current_id, 0]
-                break
-            _name, source_id, output_index = links[0]
-            if source_id not in superseded:
-                replacement = [source_id, output_index]
-                break
-            current_id = source_id
-        for source_id in path:
-            replacements[source_id] = replacement
-        return replacement
-
-    for node_id in superseded:
-        upstream_link(node_id)
-    for node_id in empty_models:
-        replacements.pop(node_id, None)
-    superseded.difference_update(empty_models)
-
-    for node_id, replacement in list(replacements.items()):
-        seen = {node_id}
-        while replacement is not None and replacement[1] == 0 and str(replacement[0]) in replacements and str(replacement[0]) not in seen:
-            seen.add(str(replacement[0]))
-            replacement = replacements[str(replacement[0])]
-        replacements[node_id] = replacement
-
-    contracted = copy.deepcopy(prompt)
-    for node_id in empty_models:
-        inputs = prompt[node_id].get("inputs", {})
-        contracted[node_id] = {"class_type": "ScenePromptCounter", "inputs": {
-            "count": 1, "enable_downstream_count": True,
-            **{name: inputs[name] for name in ("source_node_id", "source_node_name") if name in inputs},
-        }}
-    for node_id, node in contracted.items():
-        inputs = node.get("inputs") if isinstance(node, dict) else None
-        if not isinstance(inputs, dict):
-            continue
-        for name in list(inputs):
-            source_id = _prompt_link_source(inputs.get(name), node_id, name)
-            if source_id not in replacements or inputs[name][1] != 0:
-                continue
-            replacement = replacements[source_id]
-            if replacement is None:
-                inputs.pop(name, None)
-            else:
-                inputs[name] = replacement
-    return contracted, selected - superseded, replacements
-
-
-def _sync_workflow_node_links(workflow):
-    nodes = workflow.get("nodes") if isinstance(workflow, dict) else None
-    links = workflow.get("links") if isinstance(workflow, dict) else None
-    if not isinstance(nodes, list) or not isinstance(links, list):
-        return
-    sources = {}
-    targets = {}
-    for link in links:
-        parts = _workflow_link_parts(link)
-        if parts is None:
-            continue
-        link_id, source_id, source_slot, target_id, target_slot, _type = parts
-        sources.setdefault((source_id, source_slot), []).append(link_id)
-        targets[(target_id, target_slot)] = link_id
-    for node in nodes:
-        node_id = _workflow_node_id(node)
-        if node_id is None:
-            continue
-        for index, slot in enumerate(node.get("inputs", []) if isinstance(node.get("inputs"), list) else []):
-            if isinstance(slot, dict):
-                slot["link"] = targets.get((node_id, index))
-        for index, slot in enumerate(node.get("outputs", []) if isinstance(node.get("outputs"), list) else []):
-            if isinstance(slot, dict) and isinstance(slot.get("links"), list):
-                slot["links"] = list(sources.get((node_id, index), ()))
-
-
-def _contract_superseded_model_workflow(workflow, replacements, prompt=None):
-    if not isinstance(workflow, dict):
-        return workflow
-    empty_models = {str(node.get("id")) for node in workflow.get("nodes", [])
-                    if node.get("type") == "SceneApplyModel"
-                    and (prompt or {}).get(str(node.get("id")), {}).get("class_type") == "ScenePromptCounter"}
-    if not replacements and not empty_models:
-        return workflow
-    contracted = copy.deepcopy(workflow)
-    for node in contracted.get("nodes", []):
-        if str(node.get("id")) in empty_models:
-            node.update(type="ScenePromptCounter", widgets_values=[1, True],
-                        inputs=[{"name": "scene_prompt", "type": SCENE_PROMPT_TYPE, "link": None}],
-                        outputs=[{"name": "scene_prompt", "type": SCENE_PROMPT_TYPE, "links": []}])
-            node.pop("widgets_values_named", None)
-            node.setdefault("properties", {})["Node name for S&R"] = "ScenePromptCounter"
-    links = contracted.get("links")
-    if not isinstance(links, list):
-        return contracted
-    links[:] = [link for link in links if not (parts := _workflow_link_parts(link)) or parts[3] not in empty_models]
-    for link in links:
-        parts = _workflow_link_parts(link)
-        if parts is None or parts[1] not in replacements or parts[2] != 0:
-            continue
-        replacement = replacements[parts[1]]
-        if replacement is None:
-            continue
-        source_id, source_slot = replacement
-        if isinstance(link, list):
-            link[1], link[2] = source_id, source_slot
-        elif isinstance(link, dict):
-            link["origin_id"], link["origin_slot"] = source_id, source_slot
-    _sync_workflow_node_links(contracted)
-    return contracted
 
 
 def _connected_expand_resource_outputs(prompt, unique_id):
@@ -1266,6 +1079,7 @@ def _metadata_for_save_mode(
             workflow,
             snapshots,
             expand_workflow_references=metadata_mode == SAVE_METADATA_WORKFLOW,
+            retain_inputs=metadata_mode != SAVE_METADATA_WORKFLOW,
         )
         expanded_extra = {
             key: copy.deepcopy(value)
@@ -1293,18 +1107,12 @@ def _metadata_for_save_mode(
                             and node.get("inputs", {}).get("prompt_trace_kind") == "whole"
                             and source_aliases.get(node_id) in selected_parents)
         protected_ids = {node_id for node_id, alias in source_aliases.items() if alias in protected_source_ids}
-        effective_models = _effective_model_source_ids(expanded_prompt, [scene_info, *expand_infos], source_aliases)
-        contracted_prompt, selected_ids, replacements = _contract_superseded_model_sources(
-            expanded_prompt, selected_ids, protected_ids, consumer_items, effective_models, unique_id,
-        )
-        selected_ids.update(protected_ids)
-        contracted_workflow = _contract_superseded_model_workflow(expanded_workflow, replacements, contracted_prompt)
+        selected_ids = set(selected_ids) | protected_ids
         ancestor_ids = _selected_ancestor_ids(
-            contracted_prompt, unique_id, scene_info, selected_ids
+            expanded_prompt, unique_id, scene_info, selected_ids
         )
-        saved_prompt = _slice_prompt_to_ids(contracted_prompt, ancestor_ids)
+        saved_prompt = _slice_prompt_to_ids(expanded_prompt, ancestor_ids)
         retained_sources = _visible_scene_source_ids(saved_prompt, source_aliases)
-        retained_sources.update(source_aliases.get(node_id, node_id) for node_id in replacements)
         replay_values = _replay_expand_values(scene_info, expanded_prompt, source_aliases, retained_sources)
         saved_extra = {
             key: value
@@ -1312,11 +1120,11 @@ def _metadata_for_save_mode(
             if key not in {"prompt", "workflow"}
         }
         saved_extra["workflow"] = _slice_workflow_for_output(
-            contracted_workflow,
+            expanded_workflow,
             ancestor_ids,
             saved_prompt,
             preserve_physical_ancestors=True,
-            physical_prompt_ids=set(contracted_prompt),
+            physical_prompt_ids=expanded_prompt,
         )
         _apply_replay_expand_values(
             saved_prompt, saved_extra["workflow"], scene_info, replay_values, source_aliases
@@ -1328,15 +1136,10 @@ def _metadata_for_save_mode(
     if metadata_mode == SAVE_METADATA_WORKFLOW:
         return prompt, extra_pnginfo
 
-    effective_models = _effective_model_source_ids(prompt, [scene_info, *expand_infos])
-    contracted_prompt, selected_sources, replacements = _contract_superseded_model_sources(
-        prompt, selected_source_ids, protected_source_ids, consumer_items, effective_models, unique_id,
-    )
-    selected_sources.update(protected_source_ids)
-    ancestor_ids = _selected_ancestor_ids(contracted_prompt, unique_id, scene_info, selected_sources)
-    saved_prompt = _slice_prompt_to_ids(contracted_prompt, ancestor_ids)
-    # Contracted passthrough nodes still belong to the selected event's lineage.
-    retained_sources = _visible_scene_source_ids(saved_prompt) | set(replacements)
+    selected_sources = set(selected_source_ids) | protected_source_ids
+    ancestor_ids = _selected_ancestor_ids(prompt, unique_id, scene_info, selected_sources)
+    saved_prompt = _slice_prompt_to_ids(prompt, ancestor_ids)
+    retained_sources = _visible_scene_source_ids(saved_prompt)
     replay_values = _replay_expand_values(scene_info, prompt, retained_source_ids=retained_sources)
     saved_extra = None
     if extra_pnginfo is not None:
@@ -1347,7 +1150,7 @@ def _metadata_for_save_mode(
         }
         if "workflow" in extra_pnginfo:
             saved_extra["workflow"] = _slice_workflow_for_output(
-                _contract_superseded_model_workflow(extra_pnginfo["workflow"], replacements, contracted_prompt), ancestor_ids, saved_prompt
+                extra_pnginfo["workflow"], ancestor_ids, saved_prompt
             )
     _apply_replay_expand_values(
         saved_prompt,
@@ -2091,8 +1894,6 @@ def _normalize_scene_save_info(value):
         info["_plan_ref"] = value["_plan_ref"]
     if "_event_ref" in value:
         info["_event_ref"] = value["_event_ref"]
-    if "_model_links" in value:
-        info["_model_links"] = value["_model_links"]
     return info
 
 class SceneMatrix:
@@ -3326,7 +3127,6 @@ class ScenePromptExpand:
             "source_node_ids": [*row.get("source_node_ids", []), str(unique_id)] if unique_id is not None else list(row.get("source_node_ids", [])),
             "run_handle": str(run_handle or ""),
             "_plan_ref": plan,
-            "_model_links": row.get("model_links"),
         }
         if "event_ref" in item:
             save_info["_event_ref"] = item["event_ref"]

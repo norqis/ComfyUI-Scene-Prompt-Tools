@@ -781,6 +781,15 @@ class TestSceneModelSink:
     def consume(self, model, clip, vae):
         return ()
 
+class TestSceneModelImage(TestSceneModelSink):
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {**super().INPUT_TYPES()["required"], "image": ("IMAGE",)}}
+    RETURN_TYPES = ("IMAGE",)
+    OUTPUT_NODE = False
+    def consume(self, model, clip, vae, image):
+        return (image,)
+
 class TestSceneGPUImage:
     @classmethod
     def INPUT_TYPES(cls):
@@ -843,6 +852,7 @@ comfy_nodes.NODE_CLASS_MAPPINGS["LoraLoader"] = TestSceneLoraLoader
 NODE_CLASS_MAPPINGS = {
     "TestSceneModelBundle": TestSceneModelBundle,
     "TestSceneModelSink": TestSceneModelSink,
+    "TestSceneModelImage": TestSceneModelImage,
     "TestSceneTextImage": TestSceneTextImage,
     "TestSceneIntList": TestSceneIntList,
     "TestScenePlanList": TestScenePlanList,
@@ -1393,6 +1403,58 @@ NODE_CLASS_MAPPINGS = {
         self._queue_and_wait(graph)
         self.assertEqual(marker.read_text(encoding="utf-8").splitlines(), ["selected"])
 
+    def test_selected_png_keeps_overwritten_model_and_switch_without_loading_inactive_models(self):
+        from PIL import Image
+
+        folder = "selected-authored-model"
+        marker = self.base / f"{folder}.log"
+        replay_marker = self.base / f"{folder}-replay.log"
+        graph = {}
+        for loader_id, label in (("1", "earlier"), ("2", "effective"), ("3", "inactive")):
+            graph[loader_id] = {"class_type": "TestSceneModelBundle", "inputs": {"label": label, "log_path": str(marker)}}
+        for node_id, loader_id, upstream in (("4", "1", None), ("5", "2", ["4", 0]), ("6", "3", None)):
+            graph[node_id] = {"class_type": "SceneApplyModel", "inputs": {
+                "model": [loader_id, 0], "clip": [loader_id, 1], "vae": [loader_id, 2],
+                **({"scene_prompt": upstream} if upstream else {}),
+            }}
+        graph.update({
+            "7": {"class_type": "ComfySwitchNode", "inputs": {"switch": True, "on_true": ["5", 0], "on_false": ["6", 0]}},
+            "8": {"class_type": "ScenePrompterExpand", "inputs": {"scene_prompt": ["7", 0], "seed_base": 42}},
+            "9": {"class_type": "EmptyImage", "inputs": {"width": 16, "height": 16, "batch_size": 1, "color": 0}},
+            "10": {"class_type": "TestSceneModelImage", "inputs": {"image": ["9", 0], "model": ["8", 5], "clip": ["8", 6], "vae": ["8", 7]}},
+            "11": {"class_type": "SceneSaveImage", "inputs": {"images": ["10", 0], "scene_info": ["8", 2], "path": folder,
+                "metadata_mode": "生成経路ノードのみ", "expand_preset_contents": True}},
+        })
+        workflow = _workflow_for_graph(graph, version=1)
+        titles = {4: "Early model", 5: "Effective model", 7: "Selected model switch"}
+        for item in workflow["nodes"]:
+            if item["id"] in titles:
+                item["title"] = titles[item["id"]]
+        handle, workflow = self._prepare_callback_run(graph, "8", workflow)
+        try:
+            self._queue_callback_graph(graph, handle, workflow, claim_run=True)
+        finally:
+            self._request("/scene_prompt/runs/release", {"run_handle": handle})
+        self.assertEqual(marker.read_text(encoding="utf-8").splitlines(), ["effective"])
+        output = next((self.base / "output" / folder).glob("*.png"))
+        with Image.open(output) as image:
+            replay, visual = json.loads(image.text["prompt"]), json.loads(image.text["workflow"])
+        self.assertEqual(replay["4"], graph["4"])
+        self.assertEqual(replay["5"], graph["5"])
+        self.assertEqual(replay["7"]["inputs"], {"switch": True, "on_true": ["5", 0]})
+        self.assertTrue({"3", "6"}.isdisjoint(replay))
+        self.assertEqual({item["id"]: item["title"] for item in visual["nodes"] if item["id"] in titles}, titles)
+        self.assertTrue(any(edge["origin_id"] == 4 and edge["target_id"] == 5 for edge in visual["links"]))
+        for loader_id in ("1", "2"):
+            replay[loader_id]["inputs"]["log_path"] = str(replay_marker)
+        replay["11"]["inputs"]["path"] = folder + "-replay"
+        replay_handle, visual = self._prepare_callback_run(replay, "8", visual)
+        try:
+            self._queue_callback_graph(replay, replay_handle, visual, claim_run=True)
+        finally:
+            self._request("/scene_prompt/runs/release", {"run_handle": replay_handle})
+        self.assertEqual(replay_marker.read_text(encoding="utf-8").splitlines(), ["effective"])
+
     def test_http_mapped_nested_switch_snapshot_selected_callbacks_and_expanded_png_replay(self):
         from PIL import Image
 
@@ -1515,7 +1577,9 @@ NODE_CLASS_MAPPINGS = {
                         self.assertEqual(json.loads(marker.read_text(encoding="utf-8"))[0], expected,
                             "expanded PNG preserves the selected Scene and remains valid to the real executor")
                         if mode == "selected":
-                            self.assertNotIn("ComfySwitchNode", classes, "selected-only PNG contracts Scene switches to their chosen branch before core validation")
+                            switches = [node["inputs"] for node in replay.values() if node["class_type"] == "ComfySwitchNode"]
+                            self.assertTrue(switches, "selected-only PNG keeps the switches it passed through")
+                            self.assertTrue(all(len({"on_true", "on_false"}.intersection(inputs)) == 1 for inputs in switches))
                     finally:
                         self._request("/scene_prompt/runs/release", {"run_handle": replay_handle})
 
@@ -1580,10 +1644,11 @@ NODE_CLASS_MAPPINGS = {
                     self.assertEqual(len(files), 1)
                     with Image.open(files[0]) as image:
                         replay, visual = json.loads(image.text['prompt']), json.loads(image.text['workflow'])
-                    if mode == '生成経路ノードのみ' and not (literal_data and selected):
-                        self.assertEqual(replay['6']['inputs']['path'], ['10', 0] if selected else ['9', 1])
-                        self.assertNotIn('11', replay)
-                        self.assertNotIn('13', replay)
+                    if mode == '生成経路ノードのみ':
+                        self.assertEqual(replay['6']['inputs']['path'], ['13', 0])
+                        branch = 'on_true' if selected else 'on_false'
+                        self.assertEqual(replay['11']['inputs'], {'switch': ['12', 0], branch: graph['11']['inputs'][branch]})
+                        self.assertEqual(replay['13']['inputs'], {'switch': False, 'on_false': ['11', 0]})
                         self.assertEqual('9' in replay, not selected)
                     else:
                         self.assertIn('9', replay)
