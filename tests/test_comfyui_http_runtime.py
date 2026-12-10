@@ -1419,7 +1419,8 @@ NODE_CLASS_MAPPINGS = {
             }}
         graph.update({
             "7": {"class_type": "ComfySwitchNode", "inputs": {"switch": True, "on_true": ["5", 0], "on_false": ["6", 0]}},
-            "8": {"class_type": "ScenePrompterExpand", "inputs": {"scene_prompt": ["7", 0], "seed_base": 42}},
+            "8": {"class_type": "ScenePrompterExpand", "inputs": {"scene_prompt": ["7", 0], "seed_base": 42,
+                "timestamp_dir": False, "current_index": 0, "run_id": ""}},
             "9": {"class_type": "EmptyImage", "inputs": {"width": 16, "height": 16, "batch_size": 1, "color": 0}},
             "10": {"class_type": "TestSceneModelImage", "inputs": {"image": ["9", 0], "model": ["8", 5], "clip": ["8", 6], "vae": ["8", 7]}},
             "11": {"class_type": "SceneSaveImage", "inputs": {"images": ["10", 0], "scene_info": ["8", 2], "path": folder,
@@ -1439,8 +1440,9 @@ NODE_CLASS_MAPPINGS = {
         output = next((self.base / "output" / folder).glob("*.png"))
         with Image.open(output) as image:
             replay, visual = json.loads(image.text["prompt"]), json.loads(image.text["workflow"])
-        self.assertEqual(replay["4"], graph["4"])
-        self.assertEqual(replay["5"], graph["5"])
+        for node_id in ("4", "5"):
+            self.assertEqual(replay[node_id]["class_type"], "SceneApplyModel")
+            self.assertEqual(replay[node_id]["inputs"], graph[node_id]["inputs"])
         self.assertEqual(replay["7"]["inputs"], {"switch": True, "on_true": ["5", 0]})
         self.assertTrue({"3", "6"}.isdisjoint(replay))
         self.assertEqual({item["id"]: item["title"] for item in visual["nodes"] if item["id"] in titles}, titles)
