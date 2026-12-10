@@ -42,6 +42,7 @@ export async function verifyScenePromptVariables(page) {
         };
         if (mode === "nested") {
             const entry = add("ScenePresetInput"), getter = makeGetter();
+            entry.title = "Authored child input";
             link(entry, getter);
             await savePreset("test-var-child", getter, 1);
             app.graph.clear();
@@ -52,6 +53,7 @@ export async function verifyScenePromptVariables(page) {
         }
         if (mode === "routed") {
             const entry = add("ScenePresetInput"), child = await reference("test-var-child"), editable = add("ScenePrompter");
+            entry.title = "Authored parent input";
             editable.title = "Editable expanded row";
             set(editable, "positive_base", "original row");
             link(entry, child);
@@ -165,7 +167,7 @@ export async function verifyScenePromptVariables(page) {
             try { await app.handleFile(new File([png], filename, { type: "image/png" })); }
             finally { app.loadGraphData = loadGraphData; }
             const { output } = await app.graphToPrompt();
-            return { nodes: Object.values(output), workflow: savedWorkflow,
+            return { prompt: output, nodes: Object.values(output), workflow: savedWorkflow,
                 titles: Object.fromEntries(app.graph._nodes.map(node => [String(node.id), node.title])) };
         }, { image, filename });
     };
@@ -327,7 +329,14 @@ export async function verifyScenePromptVariables(page) {
         const selected = await openReplay(selectedOutputs.at(-1)[String(routed.save)].images[0], "scene-variables-selected.png");
         assert(selected.workflow?.nodes.every(node => node.flags && Number.isInteger(node.order)), "selected expanded PNG contains valid editable workflow nodes");
         assert(!selected.nodes.some(node => node.class_type === "ScenePresetReference"), "selected expanded PNG has no external preset reference");
-        titled(selected, "ScenePromptGetter", "Read color");
+        const parentInput = titled(selected, "ScenePresetInput", "Authored parent input");
+        const childInput = titled(selected, "ScenePresetInput", "Authored child input");
+        const getter = titled(selected, "ScenePromptGetter", "Read color");
+        const parentSeedLink = selected.prompt[String(parentInput.id)].inputs.scene_prompt;
+        assert(Array.isArray(parentSeedLink), "the loaded parent inlet keeps its upstream link");
+        assert(Array.isArray(selected.prompt[String(parentSeedLink[0])].inputs.scene_variables), "the linked Matrix seed remains scope-only");
+        assert.deepEqual(selected.prompt[String(childInput.id)].inputs.scene_prompt, [String(parentInput.id), 0]);
+        assert.deepEqual(selected.prompt[String(getter.id)].inputs.scene_prompt, [String(childInput.id), 0]);
         titled(selected, "ScenePrompter", "Editable expanded row");
         titled(selected, "ScenePromptCounter", "Authored preset connector");
         await run(routed, [expected.at(-1)], true);

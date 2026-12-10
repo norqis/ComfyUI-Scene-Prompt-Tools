@@ -372,9 +372,8 @@ class ScenePromptTextDeleteTests(unittest.TestCase):
                             'seed': 100, 'source_node_ids': [*item['row']['source_node_ids'], '30']}
                 saved, _ = self.nodes._metadata_for_save_mode(
                     graph, {'workflow': self.workflow(graph)}, '33', self.nodes.SAVE_METADATA_EXECUTION_PATH, info)
-                self.assertEqual(saved['10']['class_type'], 'ScenePromptCounter')
-                self.assertEqual(saved['10']['inputs']['count'], 1)
-                self.assertNotIn('20', saved)
+                self.assertEqual(saved['10'], graph['10'])
+                self.assertEqual(saved['20'], graph['20'])
                 self.assertEqual(saved['30']['inputs']['scene_prompt'], ['12' if shared_model else '11', 0])
                 self.assertEqual(saved['31']['inputs']['scene_prompt'], ['11' if shared_model else '12', 0])
                 for node_id, loader in [('11', '21'), ('12', '22')]:
@@ -382,7 +381,7 @@ class ScenePromptTextDeleteTests(unittest.TestCase):
                     self.assertIn(loader, saved)
                 self.assertEqual(saved['32']['inputs'], graph['32']['inputs'])
 
-    def test_png_superseded_root_model_keeps_empty_queue_unit(self):
+    def test_png_preserves_superseded_root_model_and_queue_unit(self):
         for metadata in (False, True):
             for index in range(4):
                 with self.subTest(metadata=metadata, index=index):
@@ -398,6 +397,7 @@ class ScenePromptTextDeleteTests(unittest.TestCase):
                         '6': {'class_type': 'SceneSaveImage', 'inputs': {'images': ['5', 4]}},
                     }
                     workflow = self.workflow(graph)
+                    next(node for node in workflow['nodes'] if str(node['id']) == '1')['title'] = 'First model setting'
                     for target in workflow['nodes']:
                         target_id = str(target['id'])
                         for slot, entry in enumerate(target['inputs']):
@@ -409,9 +409,8 @@ class ScenePromptTextDeleteTests(unittest.TestCase):
                         seed_base=100, unique_id='5', run_handle=handle, prompt=graph)['result']
                     saved, extra = self.nodes._metadata_for_save_mode(graph, {'workflow': workflow}, '6',
                         self.nodes.SAVE_METADATA_EXECUTION_PATH, expanded[2] if metadata else None)
-                    self.assertNotIn('101', saved)
-                    self.assertEqual(saved['1'], {'class_type': 'ScenePromptCounter', 'inputs': {
-                        'count': 1, 'enable_downstream_count': True, 'source_node_id': '1', 'source_node_name': 'first'}})
+                    self.assertEqual(saved['101'], graph['101'])
+                    self.assertEqual(saved['1'], graph['1'])
                     replay = self.presets._scene_node_value(saved, '4', {}, set())
                     inputs = saved['5']['inputs']
                     actual = self.nodes.ScenePromptExpand().expand(scene_prompt=replay,
@@ -420,11 +419,9 @@ class ScenePromptTextDeleteTests(unittest.TestCase):
                     self.assertEqual(actual[3], expanded[3])
                     self.assertEqual(actual[5:], expanded[5:])
                     node = next(node for node in extra['workflow']['nodes'] if str(node['id']) == '1')
-                    self.assertEqual(node['type'], 'ScenePromptCounter')
-                    self.assertEqual(node['widgets_values'], [1, True])
-                    self.assertEqual(len(node['inputs']), 1)
-                    self.assertIsNone(node['inputs'][0]['link'])
-                    self.assertFalse(any(str(link[3]) == '1' for link in extra['workflow']['links']))
+                    self.assertEqual((node['type'], node['title']), ('SceneApplyModel', 'First model setting'))
+                    self.assertEqual({slot['name'] for slot in node['inputs']}, {'model', 'clip', 'vae', 'source_node_id', 'source_node_name'})
+                    self.assertEqual({link[2] for link in extra['workflow']['links'] if str(link[1]) == '101' and str(link[3]) == '1'}, {0, 1, 2})
 
     def test_png_preserves_effective_model_in_shared_merge_and_preset(self):
         inner = {
@@ -476,8 +473,8 @@ class ScenePromptTextDeleteTests(unittest.TestCase):
                             saved, _ = self.nodes._metadata_for_save_mode(graph, {'workflow': self.workflow(graph)}, '16',
                                 self.nodes.SAVE_METADATA_EXECUTION_PATH, info, expand_preset_contents=preset_mode == 'expanded')
                             self.assertIn('11', saved)
-                            self.assertEqual('12' in saved, second_consumer)
-                            self.assertEqual('102' in saved, second_consumer)
+                            self.assertEqual(saved['12'], graph['12'])
+                            self.assertEqual(saved['102'], graph['102'])
                             for consumer, expected in [('14', links_a), *([('18', links_b)] if second_consumer else [])]:
                                 replay = self.presets._scene_node_value(saved, saved[consumer]['inputs']['scene_prompt'][0], snapshots, set())
                                 row = self.plan.item_for_normalized_plan(replay, 0, 100)['row']
@@ -597,7 +594,7 @@ class ScenePromptTextDeleteTests(unittest.TestCase):
         self.assertIn('2', saved, 'the previous contribution must remain passthrough on replay')
         self.assertEqual(saved['5']['inputs']['scene_prompt'], ['2', 0])
 
-    def test_execution_path_contracts_generic_switch_without_requiring_inactive_text(self):
+    def test_execution_path_keeps_generic_switch_without_requiring_inactive_text(self):
         for control, literal_data in itertools.product(('literal', 'primitive', 'preset'), (False, True)):
             for selected in (True, False):
                 with self.subTest(control=control, selected=selected, literal_data=literal_data):
@@ -625,18 +622,14 @@ class ScenePromptTextDeleteTests(unittest.TestCase):
                     original = copy.deepcopy(prompt)
                     workflow = self.workflow(prompt)
                     saved, extra = self.nodes._metadata_for_save_mode(prompt, {'workflow': workflow}, '8', self.nodes.SAVE_METADATA_EXECUTION_PATH, expanded[2])
-                    if literal_data and selected:
-                        self.assertEqual(saved['8']['inputs']['path'], ['7', 0])
-                        self.assertEqual(saved['8']['inputs']['label'], ['6', 0])
-                        self.assertEqual(saved['6']['inputs'], prompt['6']['inputs'])
-                    else:
-                        expected = ['5', 0] if selected else ['4', 1]
-                        self.assertEqual(saved['8']['inputs']['path'], expected)
-                        self.assertEqual(saved['8']['inputs']['label'], expected)
-                        self.assertNotIn('6', saved)
-                        self.assertNotIn('7', saved)
-                    self.assertEqual('4' in saved, not selected or literal_data)
-                    self.assertEqual('3' in saved, not selected or literal_data)
+                    self.assertEqual(saved['8']['inputs']['path'], ['7', 0])
+                    self.assertEqual(saved['8']['inputs']['label'], ['6', 0])
+                    self.assertEqual(saved['7']['inputs'], {'switch': False, 'on_false': ['6', 0]})
+                    branch = 'on_true' if selected else 'on_false'
+                    self.assertEqual(saved['6']['inputs'], {'switch': prompt['6']['inputs']['switch'], branch: prompt['6']['inputs'][branch]})
+                    self.assertEqual('4' in saved, not selected)
+                    self.assertEqual('3' in saved, not selected)
+                    self.assertEqual('9' in saved, control != 'literal')
                     saved_ids = {str(node['id']) for node in extra['workflow']['nodes']}
                     self.assertEqual(saved_ids, set(saved))
                     self.assertTrue(all(str(link[1]) in saved_ids and str(link[3]) in saved_ids for link in extra['workflow']['links']))
@@ -644,7 +637,7 @@ class ScenePromptTextDeleteTests(unittest.TestCase):
                     full, _ = self.nodes._metadata_for_save_mode(prompt, {'workflow': workflow}, '8', self.nodes.SAVE_METADATA_WORKFLOW, expanded[2])
                     self.assertEqual(full, original)
 
-    def test_literal_switch_keeps_shared_scene_ancestors_after_selected_visit(self):
+    def test_literal_switch_keeps_only_active_arm_even_with_shared_scene_ancestors(self):
         prompt = {
             '1': scene_prompt('selected'), '2': scene_prompt('other'),
             '3': {'class_type': 'ScenePrompterQueue', 'inputs': {'scene_prompt1': ['1', 0], 'scene_prompt2': ['2', 0]}},
@@ -655,24 +648,25 @@ class ScenePromptTextDeleteTests(unittest.TestCase):
         }
         # The stack visits Expand/Queue in selected mode before the literal Switch.
         included = self.nodes._selected_ancestor_ids(prompt, '7', {}, {'1', '3', '4'})
-        self.assertEqual(included, set(prompt))
-        self.assertEqual(self.nodes._slice_prompt_to_ids(prompt, included), prompt)
+        self.assertEqual(included, set(prompt) - {'2', '5'})
+        self.assertEqual(self.nodes._slice_prompt_to_ids(prompt, included)['6']['inputs'], {'switch': True, 'on_true': 'path'})
         handle = self.runs.create_run_context('default')
         plan = self.nodes.ScenePromptQueue().queue(scene_prompt1=self.build('selected', node_id='1'),
             scene_prompt2=self.build('other', node_id='2'), unique_id='3')[0]
         result = self.nodes.ScenePromptExpand().expand(scene_prompt=plan, current_index=1, seed_base=123,
             unique_id='4', run_handle=handle, prompt=prompt)
         saved, _ = self.nodes._metadata_for_save_mode(prompt, None, '7', self.nodes.SAVE_METADATA_EXECUTION_PATH, result[2])
-        self.assertEqual(saved['4']['inputs']['current_index'], 1, 'the preserved first Queue branch still occupies index zero')
+        self.assertEqual(saved['4']['inputs']['current_index'], 0, 'the inactive first Queue branch is pruned')
         replay_plan = self.presets._scene_node_value(saved, '3', {}, set())
         replay = self.nodes.ScenePromptExpand().expand(scene_prompt=replay_plan,
             **{key: saved['4']['inputs'][key] for key in ('current_index', 'seed_base')})
         self.assertEqual(replay[:2], result[:2])
-        # Saving without an executed Scene consumer still keeps required inputs.
+        # Saving without a Scene consumer still retains the selected Switch.
         prompt.pop('4')
         prompt['7']['inputs'].pop('info')
         saved, _ = self.nodes._metadata_for_save_mode(prompt, None, '7', self.nodes.SAVE_METADATA_EXECUTION_PATH, None)
-        self.assertEqual(saved, prompt)
+        self.assertEqual(set(saved), {'6', '7'})
+        self.assertEqual(saved['6']['inputs'], {'switch': True, 'on_true': 'path'})
 
     def test_execution_path_unknown_switch_control_does_not_hide_missing_text_plan(self):
         prompt = {

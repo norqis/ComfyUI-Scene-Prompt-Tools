@@ -2086,7 +2086,7 @@ class ScenePresetTests(unittest.TestCase):
         runs.release_run_context(run_handle, "default")
         self.module.release_scene_preset_snapshot(run_handle)
 
-    def test_expanded_preset_keeps_last_sibling_model_and_physical_ancestor(self):
+    def test_expanded_preset_keeps_both_models_and_physical_ancestor(self):
         prompt_inputs = basic_nodes()["2"]["inputs"]
         preset_nodes = {
             "1": {"class_type": "ScenePresetInput", "inputs": {}},
@@ -2110,7 +2110,7 @@ class ScenePresetTests(unittest.TestCase):
                 {"id": int(node_id), "type": node["class_type"], "inputs": [], "outputs": []}
                 for node_id, node in preset_nodes.items()
             ] + [{"id": 10, "type": "Reroute", "inputs": [], "outputs": []}],
-            # This canvas-only bypass must survive path slicing, but must not restore Model A.
+            # The canvas-only reroute is physically on the same selected path.
             "links": [[1, 10, 0, 7, 0, "SCENE_PROMPT"]],
             "groups": [],
         }
@@ -2130,7 +2130,7 @@ class ScenePresetTests(unittest.TestCase):
             "groups": [],
         }
         _expanded_prompt, _expanded_workflow, aliases = self.preset_metadata.expand_preset_references(
-            outer_prompt, outer_workflow, {"model-branches": snapshot},
+            outer_prompt, outer_workflow, {"model-branches": snapshot}, retain_inputs=True,
         )
         by_alias = {alias: node_id for node_id, alias in aliases.items()}
         physical_id = str(next(node["id"] for node in _expanded_workflow["nodes"] if node.get("type") == "Reroute"))
@@ -2149,12 +2149,14 @@ class ScenePresetTests(unittest.TestCase):
         finally:
             runs.release_run_context(run_handle, "default")
 
-        self.assertNotIn(by_alias["20/4"], saved_prompt)
-        self.assertNotIn(by_alias["20/6"], saved_prompt)
-        self.assertIn(by_alias["20/5"], saved_prompt)
-        self.assertIn(by_alias["20/7"], saved_prompt)
-        self.assertEqual(saved_prompt[by_alias["20/8"]]["inputs"]["scene_prompt1"], [by_alias["20/2"], 0])
+        for model_alias, loader_alias in (("20/6", "20/4"), ("20/7", "20/5")):
+            self.assertEqual(saved_prompt[by_alias[model_alias]]["class_type"], "SceneApplyModel")
+            self.assertEqual(saved_prompt[by_alias[model_alias]]["inputs"]["model"], [by_alias[loader_alias], 0])
+        self.assertEqual(saved_prompt[by_alias["20/8"]]["inputs"]["scene_prompt1"], [by_alias["20/6"], 0])
         self.assertEqual(saved_prompt[by_alias["20/8"]]["inputs"]["scene_prompt2"], [by_alias["20/7"], 0])
+        plan = self.module._scene_node_value(saved_prompt, by_alias["20/8"], {}, set())
+        self.assertEqual(self.nodes.item_for_normalized_plan(plan, 0)["row"]["model_links"],
+                         {"model": [by_alias["20/5"], 0], "clip": [by_alias["20/5"], 1], "vae": [by_alias["20/5"], 2]})
         saved_workflow = saved_extra["workflow"]
         saved_ids = {str(node["id"]) for node in saved_workflow["nodes"]}
         self.assertEqual(saved_ids, set(saved_prompt) | {physical_id})

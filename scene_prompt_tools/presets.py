@@ -1967,13 +1967,16 @@ class ScenePresetInput:
             "switch_values": (SCENE_SWITCHES_TYPE, {"hidden": True}),
             "switch_ids_json": ("STRING", {"default": "[]", "hidden": True}),
             "scene_variables": (SCENE_PROMPT_TYPE, {"hidden": True}),
+            "scene_prompt": (SCENE_PROMPT_TYPE, {"hidden": True}),
         }}
 
-    def build(self, switch_names_json="[]", switch_values=None, switch_ids_json="[]", scene_variables=None):
+    def build(self, switch_names_json="[]", switch_values=None, switch_ids_json="[]", scene_variables=None,
+              scene_prompt=None):
         switch_names(switch_names_json)
         switch_ids(switch_ids_json)
         vector = switch_binding(switch_values)
-        return (_variable_seed(scene_variables), *vector["values"], vector)
+        plan = _variable_seed(scene_variables) if scene_prompt is None else normalize_plan(scene_prompt)
+        return (plan, *vector["values"], vector)
 
 
 class ScenePresetOutput:

@@ -1291,7 +1291,7 @@ class PresetMetadataTests(unittest.TestCase):
 
     def test_png_preset_expansion_preserves_workflow_v1_links_and_bypass(self):
         child = bypassed_preset("one", "first")
-        authored_titles = {11: "Authored interior", 12: "Authored bypass", 13: "Authored output"}
+        authored_titles = {10: "Authored input", 11: "Authored interior", 12: "Authored bypass", 13: "Authored output"}
         for child_node in child["workflow"]["nodes"]:
             if child_node["id"] in authored_titles:
                 child_node["title"] = authored_titles[child_node["id"]]
@@ -1327,7 +1327,9 @@ class PresetMetadataTests(unittest.TestCase):
                 self.assertNotIn("last_link_id", saved)
                 self.assertEqual(saved["state"]["lastRerouteId"], 9)
                 nodes = {node["id"]: node for node in saved["nodes"]}
-                self.assertEqual({node.get("title") for node in nodes.values() if node["id"] > 100}, set(authored_titles.values()))
+                selected_mode = mode == self.nodes.SAVE_METADATA_EXECUTION_PATH
+                expected_titles = set(authored_titles.values()) if selected_mode else set(authored_titles.values()) - {"Authored input"}
+                self.assertEqual({node.get("title") for node in nodes.values() if node["id"] > 100}, expected_titles)
                 boundary, = [node for node in nodes.values() if "scene_preset_source_name" in node["properties"]]
                 self.assertEqual((boundary["type"], boundary["title"], boundary["properties"]["scene_preset_source_name"]),
                                  ("ScenePromptCounter", "Authored output", "Calling reference"))
@@ -1337,7 +1339,14 @@ class PresetMetadataTests(unittest.TestCase):
                 self.assertEqual(saved["state"]["lastNodeId"], max(nodes))
                 self.assertTrue(all(isinstance(link, dict) and link["id"] > 200 for link in saved["links"]))
                 self.assertEqual(saved["state"]["lastLinkId"], max(link["id"] for link in saved["links"]))
-                self.assertEqual({link["origin_id"] for link in saved["links"] if link["target_id"] == bypass}, {1})
+                bypass_source = 1
+                if selected_mode:
+                    inlet, = [node for node in nodes.values() if node.get("title") == "Authored input"]
+                    self.assertEqual(inlet["type"], "ScenePresetInput")
+                    bypass_source = inlet["id"]
+                    upstream, = [link for link in saved["links"] if link["target_id"] == bypass_source]
+                    self.assertEqual((upstream["origin_id"], inlet["inputs"][upstream["target_slot"]]["name"]), (1, "scene_prompt"))
+                self.assertEqual({link["origin_id"] for link in saved["links"] if link["target_id"] == bypass}, {bypass_source})
                 for link in saved["links"]:
                     source = nodes[link["origin_id"]]["outputs"][link["origin_slot"]]
                     target = nodes[link["target_id"]]["inputs"][link["target_slot"]]
