@@ -43,8 +43,14 @@ class ScenePlanError(ValueError):
     """Raised when a value is not a current Scene Prompt plan."""
 
 
+class UnboundSceneVariableError(ScenePlanError):
+    """A Getter has no matching Setter on a generation route."""
+
+
 class ScenePlan(dict):
     """Validated process-local plan; callers treat instances as immutable."""
+
+    _variable_scope = None
 
     def __getitem__(self, key):
         if key in ("total_batches", "total_images") and dict.get(self, "version") == 7:

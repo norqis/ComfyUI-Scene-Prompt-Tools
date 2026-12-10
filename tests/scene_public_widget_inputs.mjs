@@ -183,10 +183,12 @@ export async function verifyPublicWidgetInputs(page) {
     assert.deepEqual(result.failedLinks, [], JSON.stringify(result));
     assert.deepEqual(result.before, [], JSON.stringify(result));
     assert.deepEqual(result.reloaded, [], JSON.stringify(result));
-    assert.equal(result.types, 26);
+    assert.equal(result.types, 28);
     assert(result.fieldNames.includes('ScenePrompter.model_mode'), 'exercise the Scene Prompt model selector through a Primitive COMBO link and reload');
     assert(result.fieldNames.includes('ScenePromptGate.enabled'), 'exercise the Gate toggle through a native PrimitiveBoolean link and reload');
-    assert.equal(result.fields, 53, 'exercise all public scalar widgets, including the Gate toggle');
+    assert(result.fieldNames.includes('ScenePromptSetter.name'), 'exercise Setter name through a native STRING link and reload');
+    assert(result.fieldNames.includes('ScenePromptGetter.name'), 'exercise Getter name through a native STRING link and reload');
+    assert.equal(result.fields, 55, 'exercise all public scalar widgets');
     console.log(`real ComfyUI public widget inputs: ${result.fields} arguments / ${result.types} node classes retain links and API values after reload`);
 }
 

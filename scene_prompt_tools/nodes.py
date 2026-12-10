@@ -24,6 +24,7 @@ from comfy_execution.utils import get_executing_context
 from .switches import selected_switch_input
 from .storage import is_windows_reserved_name
 from .lora_metadata import canonical_lora_name
+from .variables import finish_matrix_variable_scope, get_variable, set_variable, without_variable_scope
 
 from .prompt import (
     DEFAULT_CATEGORY_ORDER,
@@ -582,6 +583,7 @@ def _slice_workflow_for_output(
 SCENE_NODE_TYPES = {
     "ScenePrompter", "ScenePromptLLM", "ScenePrompterMerge", "ScenePrompterQueue", "ScenePromptRandomRoute", "ScenePromptRandomRouteOutput", "ScenePrompterExpand",
     "ScenePromptCounter", "ScenePromptGate", "ScenePromptReverse", "ScenePromptDelete", "SceneMatrix", "ScenePath", "SceneEmptyLatent",
+    "ScenePromptSetter", "ScenePromptGetter",
     "SceneApplyModel", "SceneApplyLora",
     "ScenePromptCallback",
     "ScenePresetInput", "ScenePresetOutput", "ScenePresetReference",
@@ -888,9 +890,9 @@ def _selected_ancestor_ids(prompt, target_id, scene_info, selected_scene_ids=Non
             raise ValueError(f"Scene Save Image の生成経路を保存できません: ノード {node_id} の inputs が不正です。")
         included.add(node_id)
         visited.add((node_id, physical))
-        # Opaque Scene providers and residual generic Switches need their
-        # required physical inputs even when only one output item was used.
-        physical = physical or class_type == "ComfySwitchNode" or (scene_dependency and class_type not in SCENE_NODE_TYPES)
+        # A Getter's saved output can refer to an earlier plan than its input.
+        # Keep the physical input chain needed to rebuild those variable bindings.
+        physical = physical or class_type in {"ComfySwitchNode", "ScenePromptGetter"} or (scene_dependency and class_type not in SCENE_NODE_TYPES)
         for input_name, value in inputs.items():
             source_id = _prompt_link_source(value, node_id, input_name)
             if source_id is not None:
@@ -911,6 +913,10 @@ def _scene_prompt_input_names(node):
         return SCENE_PROMPT_INPUT_NAMES
     if class_type == "ScenePrompterMerge":
         return ("scene_prompt1", "scene_prompt2")
+    if class_type == "ScenePromptSetter":
+        return ("scene_prompt", "input_scene_prompt")
+    if class_type == "ScenePresetInput":
+        return ("scene_variables",)
     return ("scene_prompt",)
 
 
@@ -1203,9 +1209,14 @@ def _metadata_for_save_mode(
             expand_preset_contents = True
 
     if expand_preset_contents and isinstance(prompt, dict):
+        from .presets import matrix_row_references
+
         has_prompt_reference = any(
-            isinstance(node, dict) and node.get("class_type") == "ScenePresetReference"
-            for node in prompt.values()
+            isinstance(node, dict) and (
+                node.get("class_type") == "ScenePresetReference"
+                or node.get("class_type") == "SceneMatrix" and matrix_row_references(node_id, node)
+            )
+            for node_id, node in prompt.items()
         )
         workflow = extra_pnginfo.get("workflow") if isinstance(extra_pnginfo, dict) else None
         has_workflow_reference = (
@@ -1626,14 +1637,14 @@ def _record_consumer_selection(run_handle, unique_id, current_index, seed, plan,
 
 def _scene_run_plan(run_handle, scene_prompt=None, unique_id=None):
     if not str(run_handle or "").strip():
-        return normalize_plan(scene_prompt)
+        return without_variable_scope(normalize_plan(scene_prompt))
     cached = get_run_plan_reference(run_handle, unique_id)
     if cached is not None:
         if scene_prompt is None:
             return cached
-        actual = normalize_plan(scene_prompt)
+        actual = without_variable_scope(normalize_plan(scene_prompt))
         return cached if actual["change_key"] == cached["change_key"] else actual
-    return set_run_plan_reference(run_handle, unique_id, normalize_plan(scene_prompt))
+    return set_run_plan_reference(run_handle, unique_id, without_variable_scope(normalize_plan(scene_prompt)))
 
 
 def _scene_prompt_item_for_index(scene_prompt, current_index, normalized=None, strict=False, seed=0, model_mode=None):
@@ -2368,6 +2379,7 @@ class ScenePromptMerge:
                 "unique_id": "UNIQUE_ID",
                 "source_node_id": ("STRING", {"default": "", "hidden": True}),
                 "source_node_name": ("STRING", {"default": "", "hidden": True}),
+                "scene_scope_only_right": ("BOOLEAN", {"default": False, "hidden": True}),
             },
         }
 
@@ -2380,8 +2392,11 @@ class ScenePromptMerge:
             ]
         )
 
-    def merge(self, scene_prompt1=None, scene_prompt2=None, unique_id=None, source_node_id="", source_node_name=""):
-        return (with_source_node(merge(scene_prompt1, scene_prompt2), source_node_id or unique_id, source_node_name),)
+    def merge(self, scene_prompt1=None, scene_prompt2=None, unique_id=None, source_node_id="", source_node_name="", scene_scope_only_right=False):
+        result = merge(scene_prompt1, scene_prompt2)
+        if scene_scope_only_right:
+            result = finish_matrix_variable_scope(result, scene_prompt1, scene_prompt2)
+        return (with_source_node(result, source_node_id or unique_id, source_node_name),)
 
 
 class ScenePromptReverse:
@@ -2507,6 +2522,49 @@ class ScenePromptToText:
         positive, negative = _resolve_prompt_parts(positive, negative, (), None, seed)
         _record_consumer_selection(run_handle, unique_id, current_index, seed, plan)
         return _join_unique(positive, ", "), _join_unique(negative, ", ")
+
+
+def _scene_variable_input_types():
+    return {
+        "required": {
+            "scene_prompt": (SCENE_PROMPT_TYPE,),
+            "name": ("STRING", {"default": ""}),
+        },
+        "hidden": {
+            "unique_id": "UNIQUE_ID",
+            "source_node_id": ("STRING", {"default": "", "hidden": True}),
+            "source_node_name": ("STRING", {"default": "", "hidden": True}),
+        },
+    }
+
+
+class ScenePromptSetter:
+    DESCRIPTION = "input_scene_prompt を変数に保存します。未接続なら通過する scene_prompt を保存します。同じ名前への代入は上書きです。"
+    CATEGORY = "Scene/prompt"
+    RETURN_TYPES = (SCENE_PROMPT_TYPE,)
+    RETURN_NAMES = ("scene_prompt",)
+    FUNCTION = "set_scene_prompt"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {**_scene_variable_input_types(), "optional": {"input_scene_prompt": (SCENE_PROMPT_TYPE,)}}
+
+    def set_scene_prompt(self, name, scene_prompt, unique_id=None, source_node_id="", source_node_name="", input_scene_prompt=None):
+        return (set_variable(scene_prompt, name, source_node_id or unique_id, source_node_name,
+                             input_scene_prompt=input_scene_prompt),)
+
+
+class ScenePromptGetter:
+    DESCRIPTION = "この経路で保存した Scene の変数を saved_scene_prompt から取り出します。scene_prompt はそのまま通ります。"
+    CATEGORY = "Scene/prompt"
+    RETURN_TYPES = (SCENE_PROMPT_TYPE, SCENE_PROMPT_TYPE)
+    RETURN_NAMES = ("scene_prompt", "saved_scene_prompt")
+    FUNCTION = "get_scene_prompt"
+
+    INPUT_TYPES = staticmethod(_scene_variable_input_types)
+
+    def get_scene_prompt(self, name, scene_prompt, unique_id=None, source_node_id="", source_node_name=""):
+        return get_variable(scene_prompt, name, source_node_id or unique_id, source_node_name)
 
 
 class ScenePromptGate:

@@ -75,6 +75,8 @@ function setSceneUndoHistoryLimit(value) {
 }
 const SCENE_PLAN_NODE_CLASS_TYPES = new Set([
     "ScenePromptGate",
+    "ScenePromptSetter",
+    "ScenePromptGetter",
     "ScenePromptLLM",
     "ScenePrompter",
     "SceneMatrix",
@@ -98,6 +100,8 @@ const SCENE_PLAN_NODE_CLASS_TYPES = new Set([
 ]);
 const SCENE_SOURCE_NODE_CLASS_TYPES = new Set([
     "ScenePromptGate",
+    "ScenePromptSetter",
+    "ScenePromptGetter",
     "ScenePromptLLM",
     "ScenePrompter",
     "SceneMatrix",
@@ -117,6 +121,8 @@ const SCENE_SOURCE_NODE_CLASS_TYPES = new Set([
 const NODE_NAMES = new Set([
     "ScenePromptLLM",
     "ScenePromptMakeSwitch",
+    "ScenePromptSetter",
+    "ScenePromptGetter",
     ...PROMPT_NODE_NAMES,
     ...PROMPT_MATRIX_NODE_NAMES,
     ...SCENE_PATH_NODE_NAMES,
@@ -256,6 +262,8 @@ const SCENE_NODE_DISPLAY_NAMES = {
     ScenePrompterMerge: "Scene Prompt Merge",
     ScenePromptCounter: "Scene Prompt Count",
     ScenePromptGate: "Scene Prompt Gate",
+    ScenePromptSetter: "Scene Prompt Setter",
+    ScenePromptGetter: "Scene Prompt Getter",
     ScenePromptReverse: "Scene Prompt Reverse",
     ScenePromptDelete: "Scene Prompt Delete",
     ScenePromptToText: "Scene Prompt To Text",
@@ -4227,6 +4235,8 @@ function hideNonSceneRoleWidgets(node) {
 function hideSceneUtilityWidgets(node, nodeName) {
     const visibleWidgets = SCENE_PROMPT_TO_TEXT_NODE_NAMES.has(nodeName)
         ? new Set(["scope"])
+        : nodeName === "ScenePromptSetter" || nodeName === "ScenePromptGetter"
+            ? new Set(["name"])
         : SCENE_PROMPT_DELETE_NODE_NAMES.has(nodeName)
             ? new Set(["positive", "negative"])
         : SCENE_SAVE_IMAGE_NODE_NAMES.has(nodeName)
@@ -6057,6 +6067,8 @@ function isScenePromptSourceNode(node) {
         || isScenePromptMergeNode(node)
         || isScenePromptCounterNode(node)
         || isScenePromptGateNode(node)
+        || nodeClassName(node) === "ScenePromptSetter"
+        || nodeClassName(node) === "ScenePromptGetter"
         || isScenePromptReverseNode(node)
         || isScenePromptDeleteNode(node)
         || isScenePromptQueueNode(node)
@@ -7455,6 +7467,9 @@ function scenePromptSourceLocalCacheKey(node) {
         switch_values_json: findWidget(node, "switch_values_json")?.value ?? "[]", switch_ids_json: findWidget(node, "switch_ids_json")?.value ?? "[]" });
     if (isSceneSwitch(node)) return finish({ type: "switch", value: findWidget(node, "switch")?.value });
     if (isScenePromptGateNode(node)) return finish({ type: "gate", enabled: scenePromptGateEnabled(node) });
+    if (["ScenePromptSetter", "ScenePromptGetter"].includes(nodeClassName(node))) {
+        return finish({ type: nodeClassName(node), values: values(["name"]) });
+    }
     if (isScenePromptCallbackNode(node)) return finish({ type: "callback" });
     if (isSceneApplyModelNode(node) || isSceneApplyLoraNode(node)) {
         return finish({ type: isSceneApplyModelNode(node) ? "apply_model" : "apply_lora" });
@@ -7550,6 +7565,9 @@ function scenePresetStats(presetId, upstream, stack = new Set(), preferredPreset
                 result = source(switches.selection(node)) || emptyScenePromptStats();
             } else if (node.class_type === "ScenePromptGate") {
                 if (switches.scalar(node, "enabled", "boolean", true)) result = source("scene_prompt") || result;
+            } else if (node.class_type === "ScenePromptSetter" || node.class_type === "ScenePromptGetter") {
+                result = node.class_type === "ScenePromptGetter" && outputSlot === 1
+                    ? { ...result, error: SCENE_VARIABLE_COUNT_DEFERRED } : source("scene_prompt") || result;
             } else if (node.class_type === "ScenePrompter" || node.class_type === "ScenePromptLLM") {
                 result = source("scene_prompt") || sceneStatsSeed();
             } else if (node.class_type === "SceneMatrix") {
@@ -7612,6 +7630,18 @@ function scenePresetStats(presetId, upstream, stack = new Set(), preferredPreset
 
 function emptyScenePromptStats() {
     return { rows: 0, total: 0, totalImages: 0, unsetBatches: 0 };
+}
+
+const SCENE_VARIABLE_COUNT_DEFERRED = "変数を解決して開始時に計算";
+
+function scenePromptStatsForLinkedSource(node, name, source, seen, memo) {
+    if (sceneGetterSavedOutput(node, name, source)) return { ...emptyScenePromptStats(), error: SCENE_VARIABLE_COUNT_DEFERRED };
+    return scenePromptStats(source, seen, memo);
+}
+
+function sceneGetterSavedOutput(node, name, source) {
+    return nodeClassName(source) === "ScenePromptGetter" && !isSceneNodeBypassed(source) && !isSceneNodeMuted(source)
+        && resolveLinkedSourceFromInput(node.graph || app.graph, linkedInput(node, name)).slot === 1;
 }
 
 function sceneStatNumber(value) {
@@ -7739,33 +7769,36 @@ function scenePromptStats(node, seen = new Set(), memo = new Map()) {
     }
     if (isSceneNodeBypassed(node)) {
         const bypassSource = sceneBypassInputSource(node);
-        return finish(bypassSource ? scenePromptStats(bypassSource, new Set(seen), memo) : emptyScenePromptStats());
+        return finish(bypassSource ? scenePromptStatsForLinkedSource(node, sceneBypassInputName(node), bypassSource, new Set(seen), memo) : emptyScenePromptStats());
     }
 
     const settingsError = scenePromptSettingsError(node);
     if (settingsError) return finish({ ...emptyScenePromptStats(), error: settingsError });
     const upstream = scenePromptInputSource(node);
-    if (isSceneSwitch(node) || isScenePromptGateNode(node)) return finish(upstream ? scenePromptStats(upstream, new Set(seen), memo) : emptyScenePromptStats());
+    const upstreamStats = upstream ? scenePromptStatsForLinkedSource(node, isSceneSwitch(node) ? sceneLiveSwitchSelection(node) : "scene_prompt", upstream, new Set(seen), memo) : null;
+    if (isSceneSwitch(node) || isScenePromptGateNode(node) || nodeClassName(node) === "ScenePromptSetter" || nodeClassName(node) === "ScenePromptGetter") {
+        return finish(upstreamStats || emptyScenePromptStats());
+    }
     if (isScenePresetInputNode(node)) return finish(sceneStatsSeed());
-    if (upstream && scenePromptStats(upstream, new Set(seen), memo).hasCountHold)
+    if (upstreamStats?.hasCountHold)
         return finish(sceneScheduleForNode(node).stats);
     if (isScenePromptRandomRouteNode(node) || (upstream && sceneRandomRouteInNode(upstream) && !isScenePromptJoinNode(node))) {
         return finish(sceneScheduleForNode(node).stats);
     }
     if (isScenePromptMergeNode(node) && connectedScenePromptSourcesForMerge(node)
-        .some(({ source }) => sceneRandomRouteInNode(source) || scenePromptStats(source, new Set(seen), memo).hasCountHold))
+        .some(({ input, source }) => sceneGetterSavedOutput(node, input?.name, source) || sceneRandomRouteInNode(source) || scenePromptStats(source, new Set(seen), memo).hasCountHold))
         return finish(sceneScheduleForNode(node).stats);
     if (isScenePromptNode(node)) {
-        return finish(upstream ? scenePromptStats(upstream, new Set(seen), memo) : sceneStatsSeed());
+        return finish(upstreamStats || sceneStatsSeed());
     }
     if (isPromptMatrixNode(node)) {
         if (matrixLinesForNode(node).some(row => row.row_kind === "preset")) return finish(sceneScheduleForNode(node).stats);
         const matrixCount = matrixLinesForNode(node).length;
-        const base = upstream ? scenePromptStats(upstream, new Set(seen), memo) : sceneStatsSeed();
+        const base = upstreamStats || sceneStatsSeed();
         return finish(matrixCount || matrixConfiguredLineCount(node) ? sceneStatsMatrix(base, matrixCount) : base);
     }
     if (isScenePathNode(node)) {
-        return finish(upstream ? scenePromptStats(upstream, new Set(seen), memo) : sceneStatsSeed());
+        return finish(upstreamStats || sceneStatsSeed());
     }
     if (isScenePromptMergeNode(node)) {
         const sources = connectedScenePromptSourcesForMerge(node).map((entry) => entry.source);
@@ -7776,13 +7809,13 @@ function scenePromptStats(node, seen = new Set(), memo = new Map()) {
         return finish(sceneStatsMerge(first, second));
     }
     if (isScenePromptDeleteNode(node)) {
-        return finish(upstream ? scenePromptStats(upstream, new Set(seen), memo) : sceneStatsSeed());
+        return finish(upstreamStats || sceneStatsSeed());
     }
     if (isScenePromptReverseNode(node)) {
-        return finish(upstream ? scenePromptStats(upstream, new Set(seen), memo) : emptyScenePromptStats());
+        return finish(upstreamStats || emptyScenePromptStats());
     }
     if (isScenePromptCounterNode(node)) {
-        const base = upstream ? scenePromptStats(upstream, new Set(seen), memo) : sceneStatsSeed();
+        const base = upstreamStats || sceneStatsSeed();
         if (!scenePromptCounterDownstreamEnabled(node) || (upstream && sceneQueueBoundaryInNode(upstream))) {
             return finish(sceneScheduleForNode(node).stats);
         }
@@ -7792,22 +7825,22 @@ function scenePromptStats(node, seen = new Set(), memo = new Map()) {
         return finish(sceneScheduleForNode(node).stats);
     }
     if (isSceneEmptyLatentNode(node)) {
-        const base = upstream ? scenePromptStats(upstream, new Set(seen), memo) : sceneStatsSeed();
+        const base = upstreamStats || sceneStatsSeed();
         return finish(sceneStatsWithLatent(base, sceneEmptyLatentConfig(node).batch_size));
     }
     if (isScenePresetReferenceNode(node)) {
         const presetId = String(findWidget(node, "preset_id")?.value || "").trim();
-        const base = upstream ? scenePromptStats(upstream, new Set(seen), memo) : sceneStatsSeed();
+        const base = upstreamStats || sceneStatsSeed();
         const presetGraph = scenePresetGraphNodes(node.scenePresetGraph || scenePresetDisplayGraphs.get(presetId));
         if (sceneQueueBoundaryInNode(node) || Object.values(presetGraph || {}).some((entry) => entry?.class_type === "ScenePromptRandomRoute"))
             return finish(sceneScheduleForNode(node).stats);
         return finish(scenePresetStats(presetId, base, new Set(), node.scenePresetGraph || null, sceneLiveReferenceSwitchValues(node, node.scenePresetGraph || scenePresetDisplayGraphs.get(String(findWidget(node, "preset_id")?.value || "")))));
     }
     if (isScenePromptCallbackNode(node)) {
-        return finish(upstream ? scenePromptStats(upstream, new Set(seen), memo) : sceneStatsSeed());
+        return finish(upstreamStats || sceneStatsSeed());
     }
     if (isSceneApplyModelNode(node) || isSceneApplyLoraNode(node) || nodeClassName(node) === "ScenePromptLLM") {
-        return finish(upstream ? scenePromptStats(upstream, new Set(seen), memo) : sceneStatsSeed());
+        return finish(upstreamStats || sceneStatsSeed());
     }
     return finish(emptyScenePromptStats());
 }
@@ -8448,6 +8481,9 @@ function sceneScheduleForPreset(presetId, upstream, stack = new Set(), preferred
             else if (isSceneSwitch(entry)) plan = source(switches.selection(entry)) || sceneSchedulePlan();
             else if (entry.class_type === "ScenePromptGate")
                 plan = (switches.scalar(entry, "enabled", "boolean", true) && source("scene_prompt")) || sceneSchedulePlan();
+            else if (entry.class_type === "ScenePromptSetter" || entry.class_type === "ScenePromptGetter")
+                plan = entry.class_type === "ScenePromptGetter" && outputSlot === 1
+                    ? sceneScheduleError(SCENE_VARIABLE_COUNT_DEFERRED) : source("scene_prompt") || sceneSchedulePlan();
             else if (["ScenePrompterQueue", "ScenePromptRandomRouteOutput"].includes(entry.class_type)) {
                 const names = Array.from(SCENE_PROMPT_QUEUE_INPUT_NAMES).sort((a, b) => Number(a.slice(12)) - Number(b.slice(12)));
                 const connected = names.map((name) => ({ name, plan: source(name) })).filter(({ plan: child }) => !!child);
@@ -8526,12 +8562,17 @@ function sceneScheduleForNode(node, seen = new Set(), outputSlot = 0) {
         if (cacheKey) node.sceneQueueScheduleCache = { cacheKey, plan };
         return plan;
     };
-    if (isSceneNodeBypassed(node)) return finish(sceneScheduleForNode(sceneBypassInputSource(node), seen));
+    if (isSceneNodeBypassed(node)) return finish(sceneScheduleForLinkedInput(node, sceneBypassInputName(node), seen) || sceneSchedulePlan());
     const settingsError = scenePromptSettingsError(node);
     if (settingsError) return finish(sceneScheduleError(settingsError));
     if (isSceneSwitch(node)) return finish(sceneScheduleForLinkedInput(node, sceneLiveSwitchSelection(node), new Set(seen)) || sceneSchedulePlan());
     if (isScenePromptGateNode(node)) return finish((scenePromptGateEnabled(node)
         && sceneScheduleForLinkedInput(node, "scene_prompt", new Set(seen))) || sceneSchedulePlan());
+    if (nodeClassName(node) === "ScenePromptSetter" || nodeClassName(node) === "ScenePromptGetter") {
+        return finish(nodeClassName(node) === "ScenePromptGetter" && outputSlot === 1
+            ? sceneScheduleError(SCENE_VARIABLE_COUNT_DEFERRED)
+            : sceneScheduleForLinkedInput(node, "scene_prompt", new Set(seen)) || sceneSchedulePlan());
+    }
     if (isScenePresetInputNode(node)) return finish(outputSlot === 0
         ? sceneSchedulePlan([sceneScheduleRun({ parts: [], count: 1, row: emptyMatrixRow() })]) : sceneScheduleError("BooleanとswitchesはScene Promptではありません。"));
     if (isScenePromptRandomRouteNode(node)) {
@@ -8877,25 +8918,23 @@ function mergeScenePromptEntryLists(firstEntries, secondEntries, limit = Infinit
     return rows;
 }
 
-function sceneBypassInputSource(node) {
+function sceneBypassInputName(node) {
     if (isSceneSwitch(node)) {
         const input = (node.inputs || []).find(entry => entry.link != null && ["on_true", "on_false"].includes(entry.name));
-        const source = input ? linkedSourceNode(node, input.name) : null;
-        return source && isScenePromptSourceNode(source) ? source : null;
+        return input?.name;
     }
     if (isScenePromptMergeNode(node)) {
-        const source = connectedScenePromptSourcesForMerge(node)
-            .map((entry) => entry.source)
-            .find(Boolean);
-        return source || null;
+        return connectedScenePromptSourcesForMerge(node).find(({ source }) => source)?.input.name;
     }
     if (isScenePromptJoinNode(node)) {
-        const graph = node?.graph || app.graph;
-        const input = scenePromptQueueInputIndexes(node)[0]?.input || null;
-        const source = input ? resolveLinkedSourceFromInput(graph, input).source : null;
-        return source && isScenePromptSourceNode(source) ? source : null;
+        return scenePromptQueueInputIndexes(node)[0]?.input.name;
     }
-    return scenePromptInputSource(node);
+    return "scene_prompt";
+}
+
+function sceneBypassInputSource(node) {
+    const source = linkedSourceNode(node, sceneBypassInputName(node));
+    return source && isScenePromptSourceNode(source) ? source : null;
 }
 
 function scenePrimitiveInputValue(node, inputName, kind) {
@@ -9002,7 +9041,8 @@ function scenePromptLineageKey(node) {
             : isSceneEmptyLatentNode(current) ? ["width", "height", "batch_size"]
                 : isScenePromptQueueNode(current) ? SCENE_QUEUE_CONTROL_NAMES
                     : isScenePathNode(current) ? ["path_mode", "folder_name_mode"]
-                    : gate ? ["enabled"] : isSceneSwitch(current) ? ["switch"] : isScenePresetReferenceNode(current) || isPromptMatrixNode(current) ? ["switches"] : [];
+                    : gate ? ["enabled"] : isSceneSwitch(current) ? ["switch"] : isScenePresetReferenceNode(current) || isPromptMatrixNode(current) ? ["switches"]
+                        : ["ScenePromptSetter", "ScenePromptGetter"].includes(nodeClassName(current)) ? ["name"] : [];
         let selectedBranch = "";
         if (isSceneSwitch(current)) { try { selectedBranch = sceneLiveSwitchSelection(current); } catch { /* The control edge carries the unresolved provider. */ } }
         const edges = [];
@@ -9010,7 +9050,8 @@ function scenePromptLineageKey(node) {
             if (skipGateScene && input.name === "scene_prompt") continue;
             if (!/^scene_prompt\d*$/u.test(input.name || "") && input.name !== selectedBranch && !scalarNames.includes(input.name)
                 && !isRerouteNode(current) && !isSceneNodeBypassed(current)
-                && input.name !== "value" && !(isScenePromptCallbackNode(current) && input.name === "callback")) continue;
+                && input.name !== "value" && !(isScenePromptCallbackNode(current) && input.name === "callback")
+                && !(nodeClassName(current) === "ScenePromptSetter" && input.name === "input_scene_prompt")) continue;
             const link = graphLink(graph, input.link);
             const source = link ? graph?.getNodeById?.(link.origin_id) : null;
             if (source && !indexes.has(source)) {
@@ -9086,7 +9127,7 @@ function scenePromptPreviewEntries(node, limit = MATRIX_SECTION_VISIBLE_ROWS, se
     if (isScenePresetReferenceNode(node) || (isPromptMatrixNode(node) && matrixLinesForNode(node).some(row => row.row_kind === "preset"))) {
         return finish(sceneSchedulePrefix(sceneScheduleForNode(node), maxEntries));
     }
-    if (isSceneSwitch(node) || isScenePromptGateNode(node)) {
+    if (isSceneSwitch(node) || isScenePromptGateNode(node) || nodeClassName(node) === "ScenePromptSetter" || nodeClassName(node) === "ScenePromptGetter") {
         const source = scenePromptInputSource(node);
         return finish(source ? scenePromptPreviewEntries(source, maxEntries, new Set(seen), memo) : []);
     }
@@ -9382,7 +9423,8 @@ function sceneExpandCounts(node) {
     if (isScenePromptSourceNode(scenePromptSource)) {
         const stats = sceneRandomRouteInNode(scenePromptSource)
             ? sceneScheduleForLinkedInput(node, "scene_prompt")?.stats || emptyScenePromptStats()
-            : scenePromptStats(scenePromptSource);
+            : scenePromptStatsForLinkedSource(node, "scene_prompt", scenePromptSource);
+        if (stats.error && stats.error === SCENE_VARIABLE_COUNT_DEFERRED) return { totalBatches: null, totalImages: null, deferred: true };
         return stats.error
             ? { totalBatches: null, totalImages: null, error: stats.error }
             : { totalBatches: stats.total, totalImages: null };
@@ -9395,7 +9437,8 @@ function sceneExpandCountLabel(node, counts = sceneExpandCounts(node)) {
     if (error) {
         return error;
     }
-    const totalLabel = totalImages === null ? `${totalBatches}回` : formatSceneExpandCounts(totalBatches, totalImages);
+    const totalLabel = counts.deferred ? SCENE_VARIABLE_COUNT_DEFERRED
+        : totalImages === null ? `${totalBatches}回` : formatSceneExpandCounts(totalBatches, totalImages);
     const run = sceneBatchRunForNode(node);
     const status = sceneBatchRunStatus(run);
     if (status === "idle") {
@@ -9981,6 +10024,10 @@ function applyScenePresetSwitchBindings(apiGraph, graph) {
             promptNode.inputs ||= {};
             promptNode.inputs.switch_values = sceneSwitchBundle(values);
         }
+        if (promptNode?.class_type === "ScenePrompterMerge" && properties?.scene_matrix_scope_only_right === true) {
+            promptNode.inputs ||= {};
+            promptNode.inputs.scene_scope_only_right = true;
+        }
         if (promptNode?.class_type === "ScenePromptCounter" && properties?.scene_prompt_trace_kind === "whole") {
             promptNode.inputs ||= {};
             promptNode.inputs.prompt_trace_kind = "whole";
@@ -10002,12 +10049,14 @@ function installScenePresetSwitchBindings() {
         flushSceneWeightDraft();
         commitActiveMatrixLineDraft();
         const bindings = new Map((this.graph?._nodes || [])
-            .filter((node) => ["ScenePresetInput", "ScenePromptCounter", "ScenePromptRandomRoute"].includes(nodeClassName(node)))
+            .filter((node) => ["ScenePresetInput", "ScenePromptCounter", "ScenePromptRandomRoute"].includes(nodeClassName(node))
+                || node.properties?.scene_matrix_scope_only_right === true)
             .map((node) => [String(node.id), { properties: {
                 scene_switch_values: node.properties?.scene_switch_values === undefined ? undefined : sceneSwitchBundle(node.properties.scene_switch_values),
                 scene_prompt_trace_kind: node.properties?.scene_prompt_trace_kind,
                 scene_filename_part: node.properties?.scene_filename_part,
                 scene_random_seed: node.properties?.scene_random_seed ? { ...node.properties.scene_random_seed } : undefined,
+                scene_matrix_scope_only_right: node.properties?.scene_matrix_scope_only_right,
             } }]));
         return applyScenePresetSwitchBindings(await original.apply(this, args), { getNodeById: (id) => bindings.get(String(id)) });
     };
@@ -10369,7 +10418,8 @@ function buildSceneBatchCachedPrompt(prompt, expandNodeId) {
         seen.add(id);
         if (node.class_type === "ComfySwitchNode") sceneSwitchIds.add(id);
         for (const [name, value] of Object.entries(node.inputs || {})) {
-            if (/^scene_prompt\d*$/u.test(name) || (node.class_type === "ComfySwitchNode" && ["on_true", "on_false"].includes(name)))
+            if (/^scene_prompt\d*$/u.test(name) || (node.class_type === "ComfySwitchNode" && ["on_true", "on_false"].includes(name))
+                || (node.class_type === "ScenePromptSetter" && name === "input_scene_prompt") || name === "scene_variables")
                 scenePending.push(scenePromptInputSourceId(value));
         }
     }
@@ -13335,7 +13385,8 @@ function attachScenePresetInput(node) {
         };
         node.sceneSwitchLayoutInstalled = true;
     }
-    removeInternalInputSockets(node, { visibleNames: new Set(), removeAllExceptVisible: true });
+    const visibleNames = new Set(linkedInput(node, "scene_variables")?.link != null ? ["scene_variables"] : []);
+    removeInternalInputSockets(node, { visibleNames, removeAllExceptVisible: true });
     hideWidget(findWidget(node, "switch_ids_json"));
     hideWidget(findWidget(node, "switch_names_json"));
     hideWidget(findWidget(node, "switch_values"));
@@ -13962,6 +14013,7 @@ function attachSceneNode(node, nodeName) {
         || SCENE_PROMPT_REVERSE_NODE_NAMES.has(nodeName)
         || SCENE_PROMPT_DELETE_NODE_NAMES.has(nodeName)
         || SCENE_PROMPT_TO_TEXT_NODE_NAMES.has(nodeName)
+        || nodeName === "ScenePromptSetter" || nodeName === "ScenePromptGetter"
         || SCENE_APPLY_MODEL_NODE_NAMES.has(nodeName)
         || SCENE_APPLY_LORA_NODE_NAMES.has(nodeName)
         || SCENE_SAVE_IMAGE_NODE_NAMES.has(nodeName)

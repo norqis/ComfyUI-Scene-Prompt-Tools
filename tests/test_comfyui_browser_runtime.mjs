@@ -469,6 +469,17 @@ window.__sceneSeedRuntimeTest = {
     );
     await page.keyboard.press("Escape");
     if (process.env.SCENE_NATIVE_PROGRESS_ONLY !== "1") {
+        const allowVariableQueue = route => route.continue();
+        await page.route("**/prompt", allowVariableQueue);
+        nativeRunChecks = true;
+        try { await (await import("./scene_prompt_variables_runtime.mjs")).verifyScenePromptVariables(page); }
+        finally {
+            nativeRunChecks = false;
+            await page.unroute("**/prompt", allowVariableQueue);
+        }
+    }
+    if (process.env.SCENE_NATIVE_VARIABLE_ONLY !== "1") {
+    if (process.env.SCENE_NATIVE_PROGRESS_ONLY !== "1") {
         const allowGateQueue = route => route.continue();
         await page.route("**/prompt", allowGateQueue);
         nativeRunChecks = true;
@@ -4034,6 +4045,7 @@ window.__sceneSeedRuntimeTest = {
     assert.deepEqual(pageErrors, []);
     console.log("real ComfyUI local metadata HTTP, nested Unicode acquire/reload/validate/CPU execution, retry and Matrix inputs passed");
 }
+    }
 } catch (error) {
     console.error(output.join("").slice(-6000));
     throw error;
