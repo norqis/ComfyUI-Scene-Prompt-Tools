@@ -816,8 +816,10 @@ class ScenePromptTextDeleteTests(unittest.TestCase):
                 'scene_prompt': ['16', 0], 'callback': ['17', 0],
             }},
             '23': {'class_type': 'ScenePromptGate', 'inputs': {'scene_prompt': ['18', 0], 'enabled': True}},
+            '24': {'class_type': 'ScenePromptSetter', 'inputs': {'scene_prompt': ['23', 0], 'name': 'example'}},
+            '25': {'class_type': 'ScenePromptGetter', 'inputs': {'scene_prompt': ['24', 0], 'name': 'example'}},
             '21': {'class_type': 'ScenePromptLLM', 'inputs': {
-                'scene_prompt': ['23', 0], 'model_mode': 'Illustrious',
+                'scene_prompt': ['25', 0], 'model_mode': 'Illustrious',
                 'description': 'Saved only; no inference during execution.', 'positive': 'saved_llm_tag', 'negative': '',
             }},
             '20': {'class_type': 'ScenePromptRandomRoute', 'inputs': {

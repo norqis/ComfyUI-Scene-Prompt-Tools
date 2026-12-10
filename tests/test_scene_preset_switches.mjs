@@ -50,10 +50,10 @@ ctx.isSceneExpandNode = node => node?.type === "ScenePromptExpand";
 vm.createContext(ctx);
 const funcs = ["withSceneComputedQuery", "nodeClassName", "nodeClassNames", "isRerouteNode", "isScenePromptSourceNode", "liteGraphNodeMode", "sceneNodeMode", "isSceneNodeMuted", "isSceneNodeBypassed", "sceneNodeRevision",
     "linkedInput", "graphLink", "firstLinkedInput", "linkKey", "resolveLinkedSourceFromLink", "resolveLinkedSourceFromInput", "linkedSourceNode",
-    "scenePromptInputSource", "sceneBypassInputSource", "scenePromptSourceLocalCacheKey", "scenePromptLineageKey", "scenePromptSourceCacheKey",
+    "scenePromptInputSource", "sceneBypassInputName", "sceneBypassInputSource", "scenePromptSourceLocalCacheKey", "scenePromptLineageKey", "scenePromptSourceCacheKey",
     "clampSceneCount", "scenePrimitiveInputValue", "scenePromptCounterCount", "scenePromptCounterDownstreamEnabled", "sceneEmptyLatentConfig", "scenePromptSettingsError",
     "scenePresetGraphNodes", "apiLink", "apiInput", "parseMatrixStateValue", "scenePresetStats",
-    "sceneQueueBoundaryInPreset", "sceneQueueBoundaryInNode", "sceneRandomRouteInNode", "sceneQueuePendingInNode", "scenePromptStats",
+    "sceneQueueBoundaryInPreset", "sceneQueueBoundaryInNode", "sceneRandomRouteInNode", "sceneQueuePendingInNode", "scenePromptStats", "scenePromptStatsForLinkedSource", "sceneGetterSavedOutput",
     "scenePromptInputNumber", "scenePromptQueueInputIndexes", "connectedScenePromptSourcesForQueue", "connectedScenePromptSourcesForMerge", "scenePromptPreviewEntries", "mergeScenePromptEntryPair",
     "multiplyScenePromptEntryCount", "scenePromptEntryBatchSize", "scenePromptEntryImageCount", "sceneQueueDisplayPartsForEntry", "sceneRandomJoinReady", "sceneRandomChoicePlan", "applyScenePresetSwitchBindings",
     "downstreamNodes", "collectDownstreamSceneNodes", "clearSceneComputedCaches", "flushDownstreamSceneRefreshes", "refreshDownstreamSceneSources", "refreshDownstreamSceneNodes", "sceneQueueLockState", "syncSceneQueueControls", "attachSceneNode"];

@@ -15,7 +15,7 @@ from comfy_execution.graph_utils import is_link
 
 from .llm_node import ScenePromptLLM
 from .prompt import SCENE_PROMPT_TYPE, ScenePrompt
-from .plan import mark_prompt_whole, seed_plan, transform, with_source_node
+from .plan import UnboundSceneVariableError, make_plan, mark_prompt_whole, seed_plan, transform, with_source_node
 from .storage import public_user_directory, is_windows_reserved_name
 from .nodes import (
     SceneEmptyLatent,
@@ -27,6 +27,8 @@ from .nodes import (
     ScenePromptQueue,
     ScenePromptCounter,
     ScenePromptGate,
+    ScenePromptSetter,
+    ScenePromptGetter,
     ScenePromptReverse,
     ScenePromptDelete,
     ScenePromptToText,
@@ -40,6 +42,7 @@ from .nodes import (
     _parse_matrix_data, _normalize_matrix_sets,
 )
 from .runs import get_run_user_id, require_run_context
+from .variables import inherit_matrix_variable_scope, variable_scope
 from .switches import (SCENE_SWITCHES_TYPE, switch_binding as normalize_switch_values,
                        switch_binding, switch_names, switch_ids, preset_switch_ids, switch_key, switch_settings, resolve_switches,
                        safe_control, selected_switch_input, ScenePromptMakeSwitch, make_switch_values)
@@ -69,6 +72,8 @@ SAFE_NODE_CLASSES = {
     "ScenePrompterMerge": ScenePromptMerge,
     "ScenePromptCounter": ScenePromptCounter,
     "ScenePromptGate": ScenePromptGate,
+    "ScenePromptSetter": ScenePromptSetter,
+    "ScenePromptGetter": ScenePromptGetter,
     "ScenePromptReverse": ScenePromptReverse,
     "ScenePromptDelete": ScenePromptDelete,
     "ScenePrompterQueue": ScenePromptQueue,
@@ -112,6 +117,8 @@ DEFAULT_SOURCE_NODE_NAMES = {
     "ScenePrompterMerge": "Scene Prompt Merge",
     "ScenePromptCounter": "Scene Prompt Count",
     "ScenePromptGate": "Scene Prompt Gate",
+    "ScenePromptSetter": "Scene Prompt Setter",
+    "ScenePromptGetter": "Scene Prompt Getter",
     "ScenePromptReverse": "Scene Prompt Reverse",
     "ScenePromptDelete": "Scene Prompt Delete",
     "ScenePrompterQueue": "Scene Prompt Queue",
@@ -123,6 +130,10 @@ DEFAULT_SOURCE_NODE_NAMES = {
     "ScenePresetReference": "Scene Preset Reference",
     "ScenePromptCallbackDesktop": "Scene Prompt Callback (Desktop)",
 }
+
+VARIABLE_NODE_TYPES = {"ScenePromptSetter", "ScenePromptGetter"}
+MULTI_OUTPUT_SCENE_NODES = {BOUNDARY_INPUT: range(12), "ScenePromptRandomRoute": range(10),
+                            "ScenePromptToText": range(2), "ScenePromptGetter": range(2)}
 
 
 class ScenePresetError(ValueError):
@@ -264,13 +275,16 @@ def _compact_preset_list_graph(api_graph, local_memo=None):
     scalar_inputs = {
         "matrix_json", "batch_size", "count", "enable_downstream_count", "prompt_trace_kind", "preset_id", "reverse_scope",
         "order_mode", "alternate_block_size", "downstream_count_mode",
-        "weights_json", "preserve_join", "llm_presets_json",
+        "weights_json", "preserve_join", "llm_presets_json", "scene_scope_only_right",
         "switch_names_json", "switch_ids_json", "switch_settings_json", "switch_values", "switch_values_json", "switch",
     }
+    def is_scalar_input(node, name):
+        return name in scalar_inputs or (name == "name" and node.get("class_type") in VARIABLE_NODE_TYPES)
+
     # Keep only control strings needed by the compact list. Prompt bodies stay
     # in full definitions even when supplied through a String node.
     scalar_sources = {str(value[0]) for node in nodes.values() if isinstance(node, dict)
-                      for name, value in _node_inputs(node).items() if name in scalar_inputs and is_link(value)}
+                      for name, value in _node_inputs(node).items() if is_scalar_input(node, name) and is_link(value)}
     for node_id, node in nodes.items():
         if not isinstance(node, dict):
             continue
@@ -278,7 +292,7 @@ def _compact_preset_list_graph(api_graph, local_memo=None):
         for name, value in _node_inputs(node).items():
             if is_link(value):
                 inputs[name] = copy.deepcopy(value)
-            elif name in scalar_inputs or (name == "value" and node.get("class_type") in SAFE_VALUE_NODE_CLASSES
+            elif is_scalar_input(node, name) or (name == "value" and node.get("class_type") in SAFE_VALUE_NODE_CLASSES
                                            and (SAFE_VALUE_NODE_CLASSES[node["class_type"]] is not str or str(node_id) in scalar_sources)):
                 if name == "matrix_json":
                     inputs[name] = _compact_matrix_json(value)
@@ -587,15 +601,21 @@ def _validate_preset_graph(nodes):
             source_types = source_cls.RETURN_TYPES if source_cls else (SAFE_VALUE_TYPES.get(source_type, SCENE_PROMPT_TYPE),)
             allowed_slots = range(len(source_types))
             if type(input_value[1]) is not int or input_value[1] not in allowed_slots:
-                message = "出力番号が不正です。" if nodes.get(source_id, {}).get("class_type") == "ScenePromptRandomRoute" else "出力0だけを接続してください。"
+                message = "出力番号が不正です。" if source_type in {"ScenePromptRandomRoute", "ScenePromptGetter"} else "出力0だけを接続してください。"
                 raise ScenePresetError(
                     f"{_node_label(node_id, node)} の {input_name} は{message}"
                 )
             if source_id not in nodes:
                 raise ScenePresetError(f"{_node_label(node_id, node)} の接続先 #{source_id} がありません。")
             source_kind = source_types[input_value[1]]
-            if source_kind in {"INT", "FLOAT", "STRING", "BOOLEAN", SCENE_SWITCHES_TYPE} or class_type in {"ComfySwitchNode", "ScenePromptGate"} or input_name == "enable_downstream_count" or class_type == "ScenePresetReference" and input_name == "switches":
-                target_cls = ScenePresetReference if class_type == "ScenePresetReference" else ScenePresetOutput if class_type == BOUNDARY_OUTPUT else SAFE_NODE_CLASSES.get(class_type)
+            if (source_kind in {"INT", "FLOAT", "STRING", "BOOLEAN", SCENE_SWITCHES_TYPE}
+                    or class_type in VARIABLE_NODE_TYPES | {"ComfySwitchNode", "ScenePromptGate"}
+                    or input_name == "enable_downstream_count"
+                    or class_type == BOUNDARY_INPUT and input_name == "scene_variables"
+                    or class_type == "ScenePresetReference" and input_name == "switches"):
+                target_cls = (ScenePresetReference if class_type == "ScenePresetReference" else
+                              ScenePresetOutput if class_type == BOUNDARY_OUTPUT else
+                              ScenePresetInput if class_type == BOUNDARY_INPUT else SAFE_NODE_CLASSES.get(class_type))
                 if target_cls:
                     schema = target_cls.INPUT_TYPES()
                     definition = next((fields[input_name] for fields in schema.values() if input_name in fields), (None,))
@@ -678,7 +698,7 @@ def _validate_preset_input_values(nodes):
     for node_id, node in nodes.items():
         class_type = node.get("class_type") if isinstance(node, dict) else None
         if class_type in {BOUNDARY_INPUT, "ComfySwitchNode"} or class_type in SAFE_VALUE_NODE_CLASSES:
-            definitions = ({"switch_names_json": ("STRING",), "switch_ids_json": ("STRING",), "switch_values": (SCENE_SWITCHES_TYPE,)} if class_type == BOUNDARY_INPUT
+            definitions = (ScenePresetInput.INPUT_TYPES()["optional"] if class_type == BOUNDARY_INPUT
                            else {"switch": ("BOOLEAN",), "on_true": (SCENE_PROMPT_TYPE,), "on_false": (SCENE_PROMPT_TYPE,)} if class_type == "ComfySwitchNode"
                            else {"value": (SAFE_VALUE_TYPES[class_type],)})
         else:
@@ -749,7 +769,7 @@ def _validate_preset_runtime(nodes, user_id="default", preset_id=None):
             occurrences.update(prepare_preset_occurrences({reference_node_id: _node}, resolved, user_id, local_memo))
         except ScenePresetError as exc:
             raise ScenePresetResolutionError(str(exc), reference_node_id) from exc
-    resolved = {**resolved, "__occurrences__": occurrences}
+    resolved = {**resolved, "__occurrences__": occurrences, "__defer_unbound_variables__": True}
     output_link = validation["output_link"]
     result = _scene_node_value(nodes, output_link[0], resolved, set(), user_id=user_id)
     result = _output_value(nodes, output_link, result)
@@ -985,6 +1005,12 @@ def matrix_execution_graph(node_id, node, source_id=None):
     rows = _normalize_matrix_sets(raw_rows)
     source_id = str(source_id or node_id)
     graph = matrix_row_references(node_id, node)
+    upstream = inputs.get("scene_prompt")
+    seed = None
+    if upstream is not None:
+        seed_id = f"{node_id}/matrix-variable-seed"
+        seed = [seed_id, 0]
+        graph[seed_id] = {"class_type": BOUNDARY_INPUT, "inputs": {"scene_variables": upstream}}
     sources = []
     for raw, row in zip(raw_rows, rows):
         if not row["enabled"]:
@@ -992,13 +1018,20 @@ def matrix_execution_graph(node_id, node, source_id=None):
         reference_id = f"{node_id}/rows/{row['row_id']}"
         marker_id = reference_id + "/line"
         marker_row = {key: value for key, value in raw.items() if key not in {"row_kind", "preset_id", "switch_settings_json"}}
-        if row.get("row_kind") == "preset":
-            graph[reference_id]["inputs"].update(source_node_id=f"{source_id}/rows/{row['row_id']}", source_node_name=row["name"])
-        graph[marker_id] = {"class_type": "SceneMatrix", "inputs": {
+        is_preset = row.get("row_kind") == "preset"
+        if is_preset:
+            reference_inputs = graph[reference_id]["inputs"]
+            reference_inputs.update(source_node_id=f"{source_id}/rows/{row['row_id']}", source_node_name=row["name"])
+            if seed is not None:
+                reference_inputs["scene_prompt"] = seed
+        line_inputs = {
             "matrix_json": _canonical_json({"version": 1, "sets": [marker_row]}),
             "source_node_id": f"{source_id}/rows/{row['row_id']}/line", "source_node_name": "",
-            **({"scene_prompt": [reference_id, 0]} if row.get("row_kind") == "preset" else {}),
-        }}
+        }
+        line_source = [reference_id, 0] if is_preset else seed
+        if line_source is not None:
+            line_inputs["scene_prompt"] = line_source
+        graph[marker_id] = {"class_type": "SceneMatrix", "inputs": line_inputs}
         sources.append(marker_id)
     level = 0
     while len(sources) > 1:
@@ -1015,7 +1048,7 @@ def matrix_execution_graph(node_id, node, source_id=None):
     graph[node_id] = {"class_type": "ScenePrompterMerge", "_meta": node.get("_meta", {}), "inputs": {
         "scene_prompt2": [sources[0], 0], "source_node_id": source_id,
         "source_node_name": _source_node_name(node),
-        **({"scene_prompt1": inputs["scene_prompt"]} if inputs.get("scene_prompt") is not None else {}),
+        **({"scene_prompt1": upstream, "scene_scope_only_right": True} if upstream is not None else {}),
     }}
     return graph
 
@@ -1117,10 +1150,10 @@ def _scene_prompt_closure(nodes, source_id):
 
 def _output_value(nodes, link, result):
     kind = nodes.get(str(link[0]), {}).get("class_type")
-    slots = range(12) if kind == BOUNDARY_INPUT else range(10) if kind == "ScenePromptRandomRoute" else range(2) if kind == "ScenePromptToText" else (0,)
+    slots = MULTI_OUTPUT_SCENE_NODES.get(kind, (0,))
     if type(link[1]) is not int or link[1] not in slots:
         raise ScenePresetError(f"ノード #{link[0]} の出力番号が不正です。")
-    return result[link[1]] if kind in {BOUNDARY_INPUT, "ScenePromptRandomRoute", "ScenePromptToText"} else result
+    return result[link[1]] if kind in MULTI_OUTPUT_SCENE_NODES else result
 
 
 def _switch_bindings(input_values):
@@ -1278,7 +1311,7 @@ def _scene_node_value_impl(
     next_stack = {*(node_stack or set()), node_id}
 
     def value(raw):
-        if isinstance(raw, (list, tuple)) and len(raw) == 2 and nodes.get(str(raw[0]), {}).get("class_type") in {BOUNDARY_INPUT, "ScenePromptRandomRoute", "ScenePromptToText"} and not is_link(raw):
+        if isinstance(raw, (list, tuple)) and len(raw) == 2 and nodes.get(str(raw[0]), {}).get("class_type") in MULTI_OUTPUT_SCENE_NODES and not is_link(raw):
             raise ScenePresetError(f"ノード #{raw[0]} の出力番号が不正です。")
         if not is_link(raw):
             return raw
@@ -1305,7 +1338,8 @@ def _scene_node_value_impl(
             expected = {int: "整数", float: "数値", str: "文字列", bool: "ONまたはOFF"}[SAFE_VALUE_NODE_CLASSES[class_type]]
             raise ScenePresetError(f"{_node_label(node_id, node)} の値は{expected}で直接入力してください。") from exc
     if class_type == BOUNDARY_INPUT:
-        result = ScenePresetInput().build(**_node_inputs(node))
+        kwargs = {name: value(raw) for name, raw in _node_inputs(node).items()}
+        result = ScenePresetInput().build(**kwargs)
         memo[node_id] = result
         return result
     if class_type == "ComfySwitchNode":
@@ -1388,8 +1422,15 @@ def _scene_node_value_impl(
         kwargs.setdefault("source_node_id", f"{path}/{node_id}" if path else node_id)
         if path:
             kwargs["seed_source_id"] = f"{path}/{kwargs.get('seed_source_id') or node_id}"
-    result = getattr(cls(), cls.FUNCTION)(**kwargs)
-    memo[node_id] = result if class_type == "ScenePromptRandomRoute" else result[0]
+    try:
+        result = getattr(cls(), cls.FUNCTION)(**kwargs)
+    except UnboundSceneVariableError:
+        if class_type != "ScenePromptGetter" or not resolved.get("__defer_unbound_variables__"):
+            raise
+        # The caller can supply this variable. Keep validating everything
+        # downstream using the input's shape and guards, without materializing it.
+        result = kwargs["scene_prompt"], kwargs["scene_prompt"]
+    memo[node_id] = result if class_type in MULTI_OUTPUT_SCENE_NODES else result[0]
     return memo[node_id]
 
 
@@ -1441,6 +1482,15 @@ def _scene_node_value(
                 )
             except ScenePresetResolutionError:
                 raise
+            except UnboundSceneVariableError as exc:
+                labels = []
+                path = []
+                for occurrence in preset_stack:
+                    preset_id, reference_id = occurrence.split("@", 1)
+                    path.append(reference_id)
+                    preset = resolved.get("__occurrences__", {}).get("/".join(path)) or resolved.get(preset_id, {})
+                    labels.append(f"Preset「{preset.get('metadata', {}).get('name') or preset_id}」")
+                raise ScenePresetResolutionError(" → ".join([*labels, str(exc)]), current_id) from exc
             except (ScenePresetError, TypeError, ValueError, KeyError) as exc:
                 message = str(exc).strip() or "入力が不正です。"
                 raise ScenePresetResolutionError(
@@ -1484,7 +1534,8 @@ def _evaluate_preset_scene(
         raise ScenePresetError(f"Preset参照が循環しています: {cycle}")
     preset_value_memo = {} if preset_value_memo is None else preset_value_memo
     upstream_key = upstream.get("change_key") if isinstance(upstream, dict) else None
-    memo_key = (preset_id, upstream_key, str(reference_node_id), preset_stack, switch_key(vector), preset_switch_ids(_preset_nodes(preset)))
+    memo_key = (preset_id, upstream_key, variable_scope(upstream), str(reference_node_id),
+                preset_stack, switch_key(vector), preset_switch_ids(_preset_nodes(preset)))
     if memo_key in preset_value_memo:
         return preset_value_memo[memo_key]
     validation = preset.get("_validation") or _validate_preset_graph(_preset_nodes(preset))
@@ -1520,6 +1571,37 @@ def _reference_scene_plan(preset, resolved, upstream, user_id, run_handle, prese
         plan = transform(plan, operation={"kind": "filename_add", "payload": source_name})
     path = "/".join(part for part in [*(part.split("@", 1)[1] for part in preset_stack), str(reference_node_id)] if part)
     return with_source_node(plan, path, source_name)
+
+
+def _validate_auxiliary_variable_getters(nodes, resolved, memo, user_id, run_handle, preset_memo):
+    # The browser's continuous-run payload is sliced to its actual output
+    # graph, which can include an independent Scene Prompt To Text input.
+    sources = [source for node in nodes.values() if node.get("class_type") == "ScenePromptToText"
+               for source in (_node_inputs(node).get("scene_prompt"),)
+               if is_link(source) and str(source[0]) not in memo]
+    if not sources:
+        return
+    variable_preset_paths = set()
+    preset_has_getter = {}
+    for path, preset in resolved["__occurrences__"].items():
+        key = id(preset)
+        if key not in preset_has_getter:
+            preset_has_getter[key] = any(node.get("class_type") == "ScenePromptGetter" for node in _preset_nodes(preset).values())
+        if preset_has_getter[key]:
+            while path:
+                variable_preset_paths.add(path)
+                path = path.rpartition("/")[0]
+    if not variable_preset_paths and not any(node.get("class_type") == "ScenePromptGetter" for node in nodes.values()):
+        return
+    for source in sources:
+        source_id = str(source[0])
+        if source_id in memo:
+            continue
+        ancestors = _scene_prompt_closure(nodes, source_id)
+        if (any(node.get("class_type") == "ScenePromptGetter" for node in ancestors.values())
+                or variable_preset_paths and any(path in variable_preset_paths for path, _, _ in _find_references(ancestors))):
+            _scene_node_value(nodes, source_id, resolved, set(), user_id=user_id, run_handle=run_handle,
+                              memo=memo, preset_value_memo=preset_memo)
 
 
 def snapshot_presets_for_run(run_id, api_graph, expand_node_id=None, user_id="default", workflow=None):
@@ -1564,12 +1646,17 @@ def snapshot_presets_for_run(run_id, api_graph, expand_node_id=None, user_id="de
             except ScenePresetError as exc:
                 raise ScenePresetResolutionError(str(exc), reference_node_id) from exc
         evaluation_resolved = {**resolved, "__occurrences__": occurrences, "__switch_values__": {}}
+        scene_memo = {}
+        preset_memo = {}
         plan = (
-            _scene_node_value(scene_nodes, source[0], evaluation_resolved, set(), user_id=user_id, run_handle=run_id, preset_value_memo={})
+            _scene_node_value(scene_nodes, source[0], evaluation_resolved, set(), user_id=user_id, run_handle=run_id,
+                              memo=scene_memo, preset_value_memo=preset_memo)
             if source is not None else seed_plan()
         )
         if source is not None:
             plan = _output_value(scene_nodes, source, plan)
+        if expand_node_id is not None:
+            _validate_auxiliary_variable_getters(nodes, evaluation_resolved, scene_memo, user_id, run_id, preset_memo)
         if plan["random_guards"]:
             guard = plan["random_guards"][-1]
             raise ScenePresetError(f"Scene Prompt Random Route Input {guard['gate_id']} の分岐をOutputまたはQueueで合流してください。")
@@ -1734,6 +1821,12 @@ def list_presets(user_id="default"):
         return value
 
 
+def _variable_seed(source):
+    if source is not None and source["stats"]["total_batches"] == 0:
+        return make_plan([])
+    return inherit_matrix_variable_scope(seed_plan(), source)
+
+
 def expand_preset_reference(
     preset_id, scene_prompt=None, run_handle="", _require_context=False,
     source_node_id="", source_node_name="", unique_id=None, llm_presets_json="{}",
@@ -1774,13 +1867,14 @@ class ScenePresetInput:
             "switch_names_json": ("STRING", {"default": "[]", "hidden": True}),
             "switch_values": (SCENE_SWITCHES_TYPE, {"hidden": True}),
             "switch_ids_json": ("STRING", {"default": "[]", "hidden": True}),
+            "scene_variables": (SCENE_PROMPT_TYPE, {"hidden": True}),
         }}
 
-    def build(self, switch_names_json="[]", switch_values=None, switch_ids_json="[]"):
+    def build(self, switch_names_json="[]", switch_values=None, switch_ids_json="[]", scene_variables=None):
         switch_names(switch_names_json)
         switch_ids(switch_ids_json)
         vector = switch_binding(switch_values)
-        return (seed_plan(), *vector["values"], vector)
+        return (_variable_seed(scene_variables), *vector["values"], vector)
 
 
 class ScenePresetOutput:

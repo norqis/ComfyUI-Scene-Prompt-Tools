@@ -225,7 +225,7 @@ class PresetSwitchTests(unittest.TestCase):
                 self.switches.switch_binding(invalid)
         result = self.switches.ScenePromptMakeSwitch().build(switch_values_json=json.dumps([False, True] + [False]*8), switch_ids_json='["__proto__","constructor"]')[0]
         self.assertEqual(result["by_id"], {"__proto__": False, "constructor": True})
-        self.assertEqual(list(self.module.ScenePresetInput.INPUT_TYPES()["optional"]), ["switch_names_json", "switch_values", "switch_ids_json"])
+        self.assertEqual(list(self.module.ScenePresetInput.INPUT_TYPES()["optional"]), ["switch_names_json", "switch_values", "switch_ids_json", "scene_variables"])
         self.assertEqual(list(self.switches.ScenePromptMakeSwitch.INPUT_TYPES()["optional"]), ["switch_names_json", "switch_values_json", "switch_ids_json"])
 
     def test_unknown_id_survives_snapshot_png_and_target_slot_eight(self):

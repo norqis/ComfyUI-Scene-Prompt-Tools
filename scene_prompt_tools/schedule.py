@@ -13,6 +13,7 @@ import hashlib
 import json
 
 from . import plan as _old
+from .variables import inherit_variable_scope, merged_variable_scope, queued_variable_scope, variable_scope, without_variable_scope
 
 
 ScenePlan = _old.ScenePlan
@@ -280,7 +281,7 @@ def _policy_sum(parts):
     return result
 
 
-def _plan(units, sources=None, boundary=False, guards=()):
+def _plan(units, sources=None, boundary=False, guards=(), *, scope_from=None):
     units = list(units)
     depth = max((1 + unit.depth for unit in units), default=0)
     if depth > MAX_SCHEDULE_DEPTH:
@@ -305,6 +306,8 @@ def _plan(units, sources=None, boundary=False, guards=()):
         data.batch_prefix.append(_safe(batches))
         data.row_prefix.append(_safe(rows))
     data["change_key"] = _fingerprint(data)
+    if scope_from is not None and (scope := variable_scope(scope_from)) is not None:
+        data._variable_scope = scope
     return data
 
 
@@ -642,7 +645,7 @@ def _map_plan(plan, operation):
     source = normalize_plan(plan)
     if source["random_guards"] and operation["kind"] == "latent_set" and not _inert_random_arm(source):
         raise ScenePlanError("Scene Prompt Random Route の分岐内で Scene Empty Latent は使えません。")
-    return _plan([_map_unit(unit, operation) for unit in source["units"]], source["sources"], source["contains_queue_boundary"], source["random_guards"])
+    return _plan([_map_unit(unit, operation) for unit in source["units"]], source["sources"], source["contains_queue_boundary"], source["random_guards"], scope_from=source)
 
 
 def transform(plan, transform_row=None, *, latent=None, operation=None):
@@ -666,7 +669,7 @@ def transform(plan, transform_row=None, *, latent=None, operation=None):
             row = _old._clone_row(transform_row(copy.deepcopy(item["row"]), {"row": copy.deepcopy(item["row"]), "count": item["count"]}))
             result = _unit("run", row=row, count=item["count"])
             units.append(_unit(unit["kind"], unit=result) if fixed else result)
-    return _plan(units, source["sources"], source["contains_queue_boundary"], source["random_guards"])
+    return _plan(units, source["sources"], source["contains_queue_boundary"], source["random_guards"], scope_from=source)
 
 
 def mark_prompt_passthrough(plan):
@@ -746,7 +749,10 @@ def multiply_count(plan, factor, enable_downstream_count=True):
                 units.append(_repeat(unit, amount))
     if not enable_downstream_count and not all_strict:
         units = [_unit("count_hold", unit=units[0] if len(units) == 1 else _unit("sequence", plan=_plan(units)))]
-    return mark_prompt_passthrough(_plan(units, source["sources"], source["contains_queue_boundary"], source["random_guards"]))
+    result = _plan(units, source["sources"], source["contains_queue_boundary"], source["random_guards"])
+    if result["stats"]["total_batches"] != 0:
+        result = inherit_variable_scope(result, source)
+    return mark_prompt_passthrough(result)
 
 
 def _contains_composite(unit):
@@ -780,10 +786,11 @@ def merge(left, right):
             result = _unit("count_hold", unit=result)
         units = [result]
     elif any(_contains_composite(unit) for plan in (first, second) for unit in plan["units"]):
-        units = [_unit("product", left=first, right=second)]
+        units = [_unit("product", left=without_variable_scope(first), right=without_variable_scope(second))]
     else:
-        units = [_unit("row_product", left=first, right=second)]
-    return mark_prompt_whole(_plan(units, boundary=boundary))
+        units = [_unit("row_product", left=without_variable_scope(first), right=without_variable_scope(second))]
+    result = mark_prompt_whole(_plan(units, boundary=boundary))
+    return merged_variable_scope(result, first, second) if result["stats"]["total_batches"] != 0 else result
 
 
 def _unwrap_run(unit):
@@ -817,7 +824,7 @@ def _validate_queue_controls(order_mode, alternate_block_size, input_repeats_jso
     return order_mode, block, downstream_count_mode
 
 
-def queue(values, *, order_mode="input_order", alternate_block_size=1, input_repeats_json="{}", downstream_count_mode="multiply", queue_boundary=True):
+def queue(values, *, order_mode="input_order", alternate_block_size=1, input_repeats_json="{}", downstream_count_mode="multiply", queue_boundary=True, _locked=None):
     mode, block, count_mode = _validate_queue_controls(order_mode, alternate_block_size, input_repeats_json, downstream_count_mode)
     slots = [(index, normalize_plan(value)) for index, value in enumerate(values, start=1) if value is not None]
     zero_guards = [plan["random_guards"][-1] for _, plan in slots if _inert_random_arm(plan)]
@@ -852,9 +859,10 @@ def queue(values, *, order_mode="input_order", alternate_block_size=1, input_rep
         inputs = [plan if plan is not None else empty for plan in inputs]
         unit = _unit("random_choice", gate_id=gate["gate_id"], weights=gate["weights"], inputs=inputs, selected_arm=None,
                      **({"seed_id": gate["seed_id"]} if "seed_id" in gate else {}))
-        return mark_prompt_whole(_plan([unit], boundary=queue_boundary or any(
+        result = mark_prompt_whole(_plan([unit], boundary=queue_boundary or any(
             plan["contains_queue_boundary"] for _, plan in slots), guards=stack[:-1]))
-    locked = any(plan["contains_queue_boundary"] for _, plan in slots)
+        return queued_variable_scope(result, [plan for _, plan in guarded], mode, block, count_mode, queue_boundary)
+    locked = any(plan["contains_queue_boundary"] for _, plan in slots) if _locked is None else _locked
     sources = [{
         "index": index, "row_count": plan["stats"]["row_count"],
         "total_images": plan["stats"]["total_images"], "total_batches": plan["stats"]["total_batches"],
@@ -870,7 +878,7 @@ def queue(values, *, order_mode="input_order", alternate_block_size=1, input_rep
     else:
         streams = [
             _plan([_unit("repeat_each", unit=unit, factor=block) for unit in plan["units"]])
-            if block > 1 else plan for _, plan in slots
+            if block > 1 else without_variable_scope(plan) for _, plan in slots
         ]
         if mode == "alternate":
             units = [_unit("alternate", inputs=streams, block_size=block)]
@@ -880,7 +888,8 @@ def queue(values, *, order_mode="input_order", alternate_block_size=1, input_rep
                 units = [_unit("sequence", plan=_plan(units))]
         if count_mode == "fixed":
             units = [_unit("count_fixed", unit=unit) for unit in units]
-    return mark_prompt_whole(_plan(units, sources, queue_boundary or locked))
+    result = mark_prompt_whole(_plan(units, sources, queue_boundary or locked))
+    return queued_variable_scope(result, [plan for _, plan in slots], mode, block, count_mode, queue_boundary, locked=locked)
 
 
 def _matrix_row(base, matrix_row):
@@ -921,7 +930,7 @@ def matrix_product(plan, matrix_rows, configured):
         else:
             derived = []
         units.extend(_unit(unit["kind"], unit=item) if fixed else item for item in derived)
-    return _plan(units, boundary=source["contains_queue_boundary"], guards=source["random_guards"])
+    return _plan(units, boundary=source["contains_queue_boundary"], guards=source["random_guards"], scope_from=source if units else None)
 
 
 def random_route(plan, weights, gate_id, *, preserve_join=False, seed_id=None):
@@ -934,7 +943,7 @@ def random_route(plan, weights, gate_id, *, preserve_join=False, seed_id=None):
     outputs = []
     for arm, weight in enumerate(weights):
         guard = {"gate_id": gate_id, "arm_index": arm, "weights": weights, **seed}
-        outputs.append(_plan(source["units"] if weight else [], source["sources"] if weight else [], source["contains_queue_boundary"] if weight else False, [*source["random_guards"], guard]))
+        outputs.append(_plan(source["units"] if weight else [], source["sources"] if weight else [], source["contains_queue_boundary"] if weight else False, [*source["random_guards"], guard], scope_from=source if weight else None))
     if sum(bool(weight) for weight in weights) == 1 and not preserve_join:
         arm = next(index for index, weight in enumerate(weights) if weight)
         outputs[arm] = source

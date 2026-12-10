@@ -828,15 +828,21 @@ def _inline_matrix_presets(prompt, workflow, node_id, source_ids, state):
                 state["pending"].append(new_id)
         source_ids[new_id] = str(inputs.get("source_node_id") or source_id)
         kind = copied["class_type"]
+        properties = {"Node name for S&R": kind}
         if kind == PRESET_REFERENCE:
             names = ["scene_prompt", "switches", "filename_enabled"]
             widgets = [inputs["preset_id"], "", "{}", inputs.get("switch_settings_json", "[]"), False]
+        elif kind == PRESET_INPUT:
+            names = ["scene_variables"]
+            widgets = ["[]", "[]"]
         elif kind == "SceneMatrix":
             names = ["scene_prompt", "switches"]
             widgets = [inputs["matrix_json"], ""]
         elif kind == "ScenePrompterMerge":
             names = ["scene_prompt1", "scene_prompt2"]
             widgets = []
+            if inputs.get("scene_scope_only_right"):
+                properties["scene_matrix_scope_only_right"] = True
         else:
             names = [f"scene_prompt{number}" for number in range(1, 11)]
             widgets = []
@@ -845,7 +851,7 @@ def _inline_matrix_presets(prompt, workflow, node_id, source_ids, state):
             "order": original.get("order", 0) if key == node_id else 0,
             "title": original.get("title", "Scene Matrix") if key == node_id else copied.get("_meta", {}).get("title", kind),
             "pos": [original.get("pos", [0, 0])[0] + 180 * (index % 4), original.get("pos", [0, 0])[1] + 120 * (index // 4)],
-            "size": [240, 120], "properties": {"Node name for S&R": kind}, "widgets_values": widgets,
+            "size": [240, 120], "properties": properties, "widgets_values": widgets,
             "inputs": [{"name": name, "type": "SCENE_SWITCHES" if name == "switches" else "BOOLEAN" if name == "filename_enabled" else "SCENE_PROMPT", "link": None} for name in names],
             "outputs": [{"name": "scene_prompt", "type": "SCENE_PROMPT", "links": list(original.get("outputs", [{}])[0].get("links", []) or []) if key == node_id else []}],
         })

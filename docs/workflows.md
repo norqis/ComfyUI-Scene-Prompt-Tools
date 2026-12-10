@@ -12,6 +12,7 @@ Scene のノードは、`scene_prompt` を受け取り、プロンプトや生�
 - [ランダム分岐](#ランダム分岐)
 - [プロンプトの編集と出力](#プロンプトの編集と出力)
 - [Preset で再利用する](#preset-で再利用する)
+- [Scene を変数に保存する](#scene-を変数に保存する)
 - [モデルと LoRA](#モデルと-lora)
 - [コールバック](#コールバック)
 - [保存先と PNG](#保存先と-png)
@@ -30,6 +31,7 @@ Scene のノードは、`scene_prompt` を受け取り、プロンプトや生�
 | Scene Preset Input / Output / Reference | Scene のまとまりを保存し、呼び出す |
 | Scene Prompt Make Switch | Preset に渡すスイッチを設定する |
 | Scene Prompt Gate | 有効な経路だけを通し、無効な経路を0件にする |
+| Scene Prompt Setter / Getter | その経路の Scene を名前付きで保存し、あとから参照する |
 | Scene Prompt Callback | Scene 上の位置でコールバックを実行する |
 | Scene Prompt Callback (Discord / Request / Desktop) | コールバックの送信先と内容を設定する |
 | Scene Prompt Expand / Scene Save Image | 計画から生成条件を取り出す／PNG を保存する |
@@ -153,6 +155,18 @@ ComfyUI 標準の **If/Else Switch**（日本語表示は **スイッチ**、BET
 入力のスイッチ一式が未接続なら OFF として扱います。単独のスイッチだけなら標準の Boolean 入力も使えます。入れ子へ値を渡すときは、親 Input の **スイッチ一式** を子 Reference へ接続し、子側で照合用IDを設定してください。中間の Preset にそのIDがなくても、スイッチ一式の接続が続けば奥へ持ち越します。IDは前後の空白を除いて照合し、大文字・小文字は区別します。同じ Preset 内で空欄以外のIDは重複できません。**IDで引き継ぐ** 設定では、IDが空欄・一致しない場合や旧データは番号で引き継がずOFFです。明示したON/OFFはIDの有無に関係なく保持します。旧データへIDは自動設定しません。表示名を変えても引継ぎは変わりません。接続なしでの継承はありません。
 
 名前、ON/OFF、対応は編集と同時に反映され、Undo/Redo も使えます。連続生成は開始時の値を維持します。Reference ごとの LLM 生成結果は [Preset ごとの生成結果](llm.md#preset-ごとの生成結果)を参照してください。
+
+## Scene を変数に保存する
+
+**Scene Prompt Setter** の `name` に変数名を入れます。`scene_prompt` はそのまま次へ渡し、同時に変数へ保存します。別の Scene を保存したい場合だけ、`input_scene_prompt` に接続します。同じ経路でもう一度同じ名前で保存すると上書きします。
+
+後続に **Scene Prompt Getter** を置き、現在の経路を `scene_prompt` に接続して、同じ `name` を指定します。`scene_prompt` 出力には現在の Scene、`saved_scene_prompt` 出力には保存した Scene が出ます。読み出しても保存した値は消えません。
+
+例えば、枝 A と枝 B がそれぞれ `base` を保存してから同じ Preset を呼ぶと、Preset の奥にある Getter は呼び出し元の枝の `base` を読み出します。変数はその実行内だけで使われ、ワークフローやファイルに値を保存しません。実行するたびに空から始まります。
+
+連続生成では、実行される経路に未登録の Getter があれば、画像の生成を開始する前に止まります。保存した Scene を取り出す経路の件数は、連続生成の開始時に計算されます。
+
+Queue で合流した枝それぞれの変数を Matrix の Preset 行で参照する場合は、枝ごとに Matrix を置いてから Queue で合流してください。合流後の Matrix 内で参照すると、別の枝の値を混ぜずに停止します。
 
 ## モデルと LoRA
 

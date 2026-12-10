@@ -348,7 +348,7 @@ class PresetMetadataTests(unittest.TestCase):
         expanded, _visual, _aliases = self.metadata_module.expand_preset_references(prompt, outer_workflow(prompt), snapshots)
         self.assertEqual(expanded["2"]["class_type"], "ScenePrompterMerge")
         self.assertEqual(set(expanded["2"]["inputs"]), {
-            "scene_prompt1", "scene_prompt2", "source_node_id", "source_node_name"})
+            "scene_prompt1", "scene_prompt2", "source_node_id", "source_node_name", "scene_scope_only_right"})
         replay = self.presets._scene_node_value(expanded, "2", {}, set())
         for plan in (runtime, replay):
             self.assertEqual(self.nodes.ScenePromptExpand().expand(scene_prompt=plan)[0], "outside, inside")
