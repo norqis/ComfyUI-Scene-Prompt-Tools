@@ -592,7 +592,7 @@ def _renumber_graph(graph, offset):
     return result
 
 
-def _workflow_for_graph(graph):
+def _workflow_for_graph(graph, *, version=None):
     nodes = []
     links = []
     link_id = 1
@@ -613,6 +613,8 @@ def _workflow_for_graph(graph):
             "outputs": outputs,
             "widgets_values": [node.get("inputs", {}).get("preset_id", "")] if node["class_type"] == "ScenePresetReference" else [],
         })
+        if version is not None:
+            nodes[-1].update(size=[180, 100], flags={}, order=index, mode=0, properties={})
     by_id = {str(node["id"]): node for node in nodes}
     for target_id, target in graph.items():
         for target_slot, (_name, value) in enumerate(target.get("inputs", {}).items()):
@@ -626,7 +628,13 @@ def _workflow_for_graph(graph):
             by_id[str(target_id)]["inputs"][target_slot]["link"] = link_id
             links.append([link_id, int(source_id), source_slot, int(target_id), target_slot, "*"])
             link_id += 1
-    return {"version": 1, "nodes": nodes, "links": links, "groups": [], "last_node_id": max(int(node_id) for node_id in graph), "last_link_id": link_id - 1}
+    last_node_id = max(int(node_id) for node_id in graph)
+    if version == 1:
+        fields = ("id", "origin_id", "origin_slot", "target_id", "target_slot", "type")
+        return {"version": version, "nodes": nodes, "links": [dict(zip(fields, link)) for link in links],
+                "groups": [], "state": {"lastNodeId": last_node_id, "lastLinkId": link_id - 1}}
+    return {"version": version if version is not None else 1, "nodes": nodes, "links": links, "groups": [],
+            "last_node_id": last_node_id, "last_link_id": link_id - 1}
 
 
 def _switch_workflow_for_graph(graph):
@@ -3264,30 +3272,30 @@ NODE_CLASS_MAPPINGS = {
 
     def test_starting_passthrough_and_required_preset_save_and_png_replay(self):
         from PIL import Image
-        for kind in ("pass", "required", "bypass"):
-            preset_id = f"seed-{kind}"
+        for kind, version in (("pass", 0.4), ("required", 0.4), ("bypass", 0.4), ("bypass", 1)):
+            preset_id = f"seed-{kind}" + ("-v1" if version == 1 else "")
             preset_nodes = {
                 "1": {"class_type": "ScenePresetInput", "inputs": {}},
                 "2": {"class_type": "ScenePromptReverse", "inputs": {"scene_prompt": ["1", 0], "reverse_scope": "全てのノード"}},
                 "3": {"class_type": "ScenePresetOutput", "inputs": {"preset_id": preset_id, "preset_name": preset_id, "scene_prompt": ["2", 0]}},
             }
-            preset_workflow = _workflow_for_graph(preset_nodes)
+            preset_workflow = _workflow_for_graph(preset_nodes, version=version)
             if kind != "required":
                 preset_nodes.pop("2")
                 preset_nodes["3"]["inputs"]["scene_prompt"] = ["1", 0]
                 if kind == "pass":
-                    preset_workflow = _workflow_for_graph(preset_nodes)
+                    preset_workflow = _workflow_for_graph(preset_nodes, version=version)
                 else:
                     next(node for node in preset_workflow["nodes"] if node["id"] == 2)["mode"] = 4
             self._request("/scene_presets/save", {"preset_id": preset_id, "name": preset_id, "output_node_id": "3",
                 "api_graph": {"output": preset_nodes}, "workflow": preset_workflow})
             for mode in ("ワークフロー全体", "生成経路ノードのみ"):
-                with self.subTest(kind=kind, mode=mode):
-                    path = f"seed-preset-{kind}-{mode}"
+                with self.subTest(kind=kind, version=version, mode=mode):
+                    path = f"{preset_id}-{mode}"
                     graph = _save_graph(mode, path, expand_presets=True)
                     graph["1"] = {"class_type": "ScenePresetReference", "inputs": {"preset_id": preset_id}}
                     graph["2"] = {"class_type": "ScenePromptReverse", "inputs": {"scene_prompt": ["1", 0], "reverse_scope": "全てのノード"}}
-                    handle, workflow = self._prepare_callback_run(graph, "4")
+                    handle, workflow = self._prepare_callback_run(graph, "4", _workflow_for_graph(graph, version=version))
                     try:
                         self._queue_callback_graph(graph, handle, workflow, claim_run=True)
                         files = list((self.base / "output" / path).glob("*.png"))
@@ -3296,10 +3304,18 @@ NODE_CLASS_MAPPINGS = {
                             replay, replay_workflow = json.loads(image.text["prompt"]), json.loads(image.text["workflow"])
                         self.assertIn("ScenePresetInput", {node["class_type"] for node in replay.values()})
                         self.assertNotIn("ScenePresetReference", {node["class_type"] for node in replay.values()})
+                        self.assertEqual(replay_workflow["version"], version)
                         if kind == "bypass":
                             bypass = next(node for node in replay_workflow["nodes"] if node.get("mode") == 4)
-                            self.assertTrue(any(link[3] == bypass["id"] for link in replay_workflow["links"]))
-                            self.assertTrue(any(link[1] == bypass["id"] for link in replay_workflow["links"]))
+                            links = replay_workflow["links"]
+                            if version == 1:
+                                self.assertTrue(all(isinstance(link, dict) for link in links))
+                                edges = [(link["origin_id"], link["target_id"]) for link in links]
+                            else:
+                                self.assertTrue(all(isinstance(link, list) for link in links))
+                                edges = [(link[1], link[3]) for link in links]
+                            self.assertIn(bypass["id"], [target for _source, target in edges])
+                            self.assertIn(bypass["id"], [source for source, _target in edges])
                         for node in replay.values():
                             if node["class_type"] == "SceneSaveImage":
                                 node["inputs"]["path"] = path + "-replay"
