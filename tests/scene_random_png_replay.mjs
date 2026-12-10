@@ -215,7 +215,8 @@ export async function testRandomPngReplay(page) {
                 const reloaded = await app.graphToPrompt();
                 execution = await execute();
                 rows.push(execution[image.id].text);
-                switches.push({ mode, selected, rows, retained: Object.values(reloaded.output).map(node => node.class_type) });
+                switches.push({ mode, selected, rows, retained: Object.values(reloaded.output).map(node => node.class_type),
+                    switchNode: reloaded.output[String(gate.id)], literalId: String(literal.id), textId: String(text.id) });
             }
         }
 
@@ -309,10 +310,17 @@ export async function testRandomPngReplay(page) {
     for (const entry of result.switches) {
         const expected = entry.selected ? 'LITERAL_SELECTED' : 'TEXT_SELECTED';
         assert.deepEqual(entry.rows.map(row => row[0]), [expected, expected], 'native PNG import preserves the actual generic Switch branch');
+        assert.equal(entry.switchNode?.class_type, 'ComfySwitchNode', 'the traversed Switch remains in the loaded graph');
+        assert.equal(entry.switchNode.inputs.switch, entry.selected);
+        const selectedPort = entry.selected ? 'on_true' : 'on_false';
+        const inactivePort = entry.selected ? 'on_false' : 'on_true';
+        assert.deepEqual(entry.switchNode.inputs[selectedPort], [entry.selected ? entry.literalId : entry.textId, 0]);
         if (entry.mode === '生成経路ノードのみ') {
-            assert(!entry.retained.includes('ComfySwitchNode'));
+            assert.equal(entry.switchNode.inputs[inactivePort], undefined, 'the inactive lazy link is omitted');
             assert.equal(entry.retained.includes('ScenePromptToText'), !entry.selected);
-        } else assert(entry.retained.includes('ComfySwitchNode'));
+        } else {
+            assert.deepEqual(entry.switchNode.inputs[inactivePort], [entry.selected ? entry.textId : entry.literalId, 0]);
+        }
     }
     for (const entry of result.random) {
         if (entry.ordinary) assert.equal(entry.rows[0][0], entry.rows[0][1], 'ordinary Queue assigns a common fresh seed');
