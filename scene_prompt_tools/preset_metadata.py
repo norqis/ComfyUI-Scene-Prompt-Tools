@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 from collections.abc import Mapping
 from itertools import chain
+from .nodes import _new_workflow_link, _prune_workflow_reroutes, _record_workflow_last_id, _workflow_last_id, _workflow_link_parts
 from .switches import safe_control, resolve_switches, make_switch_values, switch_binding, preset_switch_ids
 
 
@@ -66,6 +67,8 @@ def _new_node_ids(prompt, workflow):
     used = {str(node_id) for node_id in prompt}
     used.update(str(node.get("id")) for node in workflow.get("nodes", []) if isinstance(node, dict) and node.get("id") is not None)
     numeric = [int(value) for value in used if value.isdigit()]
+    if workflow.get("version") == 1:
+        numeric.append(_workflow_last_id(workflow, "node"))
     next_id = max(numeric, default=0) + 1
 
     def allocate():
@@ -78,6 +81,15 @@ def _new_node_ids(prompt, workflow):
         return value
 
     return allocate
+
+
+def _record_expanded_workflow_ids(workflow, node_ids, last_link_id):
+    last_node_id = max((int(node_id) for node_id in node_ids if node_id.isdigit()), default=0)
+    if workflow.get("version") == 1:
+        _record_workflow_last_id(workflow, "node", last_node_id)
+    else:
+        workflow["last_node_id"] = last_node_id
+    _record_workflow_last_id(workflow, "link", last_link_id)
 
 
 def _register_consumers(consumers, node_id, node):
@@ -200,7 +212,7 @@ def _preset_physical_boundaries(preset, mapping, input_id, output_id):
     return entries, output
 
 
-def _clone_preset_workflow_nodes(preset, mapping, reference_node, reference_source, filename_part=""):
+def _clone_preset_workflow_nodes(preset, mapping, reference_node, reference_source, filename_part="", source_name=""):
     templates = _workflow_template_index(_workflow_nodes(preset))
     api_nodes = _nodes(preset)
     internal_ids = list(mapping)
@@ -223,13 +235,14 @@ def _clone_preset_workflow_nodes(preset, mapping, reference_node, reference_sour
         if copied.get("type") == PRESET_OUTPUT:
             # Preserve the Reference's whole-prompt boundary after PNG import.
             copied["type"] = "ScenePromptCounter"
-            copied["title"] = reference_node.get("title") or "Scene Preset Reference"
+            copied["title"] = copied.get("title") or "Scene Preset Output"
             copied["mode"] = 0
             copied["widgets_values"] = [1, True]
             copied.pop("widgets_values_named", None)
             copied["inputs"] = [{"name": "scene_prompt", "type": "SCENE_PROMPT", "link": None}]
             copied["outputs"] = [{"name": "scene_prompt", "type": "SCENE_PROMPT", "links": []}]
-            copied["properties"] = {"Node name for S&R": "ScenePromptCounter", "scene_prompt_trace_kind": "whole"}
+            copied["properties"] = {"Node name for S&R": "ScenePromptCounter", "scene_prompt_trace_kind": "whole",
+                                    "scene_preset_source_name": source_name or reference_node.get("title") or "Scene Preset Reference"}
             if filename_part:
                 copied["properties"]["scene_filename_part"] = filename_part
         for slot in copied.get("inputs", []) if isinstance(copied.get("inputs"), list) else []:
@@ -313,7 +326,8 @@ def _inline_reference(prompt, workflow, reference_id, preset, source_ids, state)
     if not isinstance(workflow_reference, dict):
         raise ValueError(f"workflow にPreset参照ノード #{reference_id} がありません。")
     workflow["nodes"] = [node for node in outer_nodes if str(node.get("id")) != reference_id]
-    copied_workflow_nodes = _clone_preset_workflow_nodes(preset, mapping, workflow_reference, reference_source, filename_part)
+    copied_workflow_nodes = _clone_preset_workflow_nodes(preset, mapping, workflow_reference, reference_source, filename_part,
+                                                        inputs.get("source_node_name", ""))
     if input_id in mapping:
         for copied_node in copied_workflow_nodes:
             if str(copied_node["id"]) == mapping[input_id]:
@@ -342,12 +356,6 @@ def _inline_reference(prompt, workflow, reference_id, preset, source_ids, state)
 
 def _workflow_id(node_id):
     return int(node_id) if str(node_id).isdigit() else node_id
-
-
-def _workflow_link_parts(link):
-    if not isinstance(link, list) or len(link) < 6:
-        return None
-    return link[0], str(link[1]), link[2], str(link[3]), link[4], link[5]
 
 
 def _remove_link_from_slots(by_id, link):
@@ -423,7 +431,7 @@ def _resolve_reference_entry_slots(reference_id, state, by_id):
     return result
 
 
-def _add_workflow_link(links, by_id, next_link_id, source_id, source_slot, target_id, target_slot, link_type, added):
+def _add_workflow_link(workflow, links, by_id, next_link_id, source_id, source_slot, target_id, target_slot, link_type, added):
     source_id = str(source_id)
     target_id = str(target_id)
     key = (source_id, source_slot, target_id, target_slot)
@@ -445,34 +453,17 @@ def _add_workflow_link(links, by_id, next_link_id, source_id, source_slot, targe
         output["links"] = []
     output["links"].append(next_link_id)
     target_input["link"] = next_link_id
-    links.append([
+    links.append(_new_workflow_link(
+        workflow,
         next_link_id,
-        _workflow_id(source_id),
+        source["id"],
         source_slot,
-        _workflow_id(target_id),
+        target["id"],
         target_slot,
         link_type or target_input.get("type") or output.get("type") or "*",
-    ])
+    ))
     added.add(key)
     return next_link_id + 1
-
-
-def _remove_reference_reroutes(workflow, removed_link_ids):
-    reroutes = workflow.get("reroutes")
-    if not isinstance(reroutes, list) or not removed_link_ids:
-        return
-    updated = []
-    for reroute in reroutes:
-        link_ids = reroute.get("linkIds") if isinstance(reroute, dict) else None
-        if not isinstance(link_ids, list) or not any(link_id in removed_link_ids for link_id in link_ids):
-            updated.append(reroute)
-            continue
-        kept_ids = [link_id for link_id in link_ids if link_id not in removed_link_ids]
-        if kept_ids:
-            copied = copy.deepcopy(reroute)
-            copied["linkIds"] = kept_ids
-            updated.append(copied)
-    workflow["reroutes"] = updated
 
 
 def _rebuild_expanded_workflow_links(prompt, workflow, state):
@@ -482,11 +473,11 @@ def _rebuild_expanded_workflow_links(prompt, workflow, state):
         raise ValueError("Scene Save Image の workflow が不正です。")
     by_id = {str(node.get("id")): node for node in nodes if isinstance(node, dict) and node.get("id") is not None}
     reference_ids = set(state["references"])
-    original_links = workflow.get("links")
+    original_links = workflow.get("links", [])
     if not isinstance(original_links, list):
         raise ValueError("Scene Save Image の workflow links が不正です。")
     old_link_ids = [parts[0] for link in original_links if (parts := _workflow_link_parts(link)) is not None and isinstance(parts[0], int)]
-    old_link_ids.append(workflow.get("last_link_id") if isinstance(workflow.get("last_link_id"), int) else 0)
+    old_link_ids.append(_workflow_last_id(workflow, "link"))
     next_link_id = max(old_link_ids, default=0) + 1
     links = []
     removed = []
@@ -497,11 +488,6 @@ def _rebuild_expanded_workflow_links(prompt, workflow, state):
             _remove_link_from_slots(by_id, link)
         else:
             links.append(link)
-    _remove_reference_reroutes(
-        workflow,
-        {parts[0] for link in removed if (parts := _workflow_link_parts(link)) is not None},
-    )
-
     added = set()
     physical_targets = {
         (str(target_id), target_slot)
@@ -547,7 +533,7 @@ def _rebuild_expanded_workflow_links(prompt, workflow, state):
             if (str(target_id), target_slot) in physical_targets:
                 continue
             next_link_id = _add_workflow_link(
-                links, by_id, next_link_id, source_id, source_slot, target_id, target_slot, None, added
+                workflow, links, by_id, next_link_id, source_id, source_slot, target_id, target_slot, None, added
             )
 
     # Resolve both ends, including an original Reference -> Reference link.
@@ -563,6 +549,7 @@ def _rebuild_expanded_workflow_links(prompt, workflow, state):
         for resolved_source_id, resolved_source_slot in source_ids:
             for resolved_target_id, resolved_target_slot in target_ids:
                 next_link_id = _add_workflow_link(
+                    workflow,
                     links,
                     by_id,
                     next_link_id,
@@ -574,22 +561,25 @@ def _rebuild_expanded_workflow_links(prompt, workflow, state):
                     added,
                 )
     workflow["links"] = links
-    numeric_ids = [int(node_id) for node_id in by_id if node_id.isdigit()]
-    workflow["last_node_id"] = max(numeric_ids, default=0)
-    workflow["last_link_id"] = next_link_id - 1
+    if removed or state.get("matrix_links_removed"):
+        _prune_workflow_reroutes(workflow)
+    _record_expanded_workflow_ids(workflow, by_id, next_link_id - 1)
 
 
 def _workflow_reference_preset_id(node):
-    values = node.get("widgets_values") if isinstance(node, dict) else None
-    preset_id = str(values[0] or "").strip() if isinstance(values, list) and values else ""
+    from .presets import _workflow_widget_value
+
+    preset_id = str(_workflow_widget_value(node, "preset_id", 0, "") or "").strip()
     if not preset_id:
         raise ValueError("workflow のScene Preset ReferenceにPreset IDがありません。")
     return preset_id
 
 
 def _expand_workflow_only_reference(workflow, reference_id, preset, frozen_vector=None, reference_path=None):
+    from .presets import _workflow_widget_value
+
     nodes = workflow.get("nodes")
-    links = workflow.get("links")
+    links = workflow.get("links", [])
     if not isinstance(nodes, list) or not isinstance(links, list):
         raise ValueError("Scene Save Image の workflow が不正です。")
     by_id = {str(node.get("id")): node for node in nodes if isinstance(node, dict) and node.get("id") is not None}
@@ -625,14 +615,13 @@ def _expand_workflow_only_reference(workflow, reference_id, preset, frozen_vecto
                 source_id, source_slot = edges[(source_id, input_slot)]
             source = by_id.get(source_id, {})
             if source.get("type") == "ScenePromptMakeSwitch" and source_slot == 0:
-                saved = source.get("widgets_values", [])
-                incoming_bundle = make_switch_values(source.get("widgets_values_named", {}).get("switch_values_json", saved[1] if len(saved) > 1 else "[]"), source.get("widgets_values_named", {}).get("switch_ids_json", saved[2] if len(saved) > 2 else "[]"))
+                incoming_bundle = make_switch_values(_workflow_widget_value(source, "switch_values_json", 1, "[]"),
+                                                     _workflow_widget_value(source, "switch_ids_json", 2, "[]"))
             elif source.get("type") == PRESET_INPUT and source_slot == 11:
                 incoming_bundle = source.get("properties", {}).get("scene_switch_values")
             else:
                 raise ValueError("Presetのswitches入力を安全に取得できません。")
-    widgets = reference.get("widgets_values", [])
-    settings = widgets[3] if len(widgets) > 3 else "[]"
+    settings = _workflow_widget_value(reference, "switch_settings_json", 3, "[]")
     vector = switch_binding(frozen_vector) if frozen_vector is not None else resolve_switches(incoming_bundle, settings, preset_switch_ids(preset_nodes))
     allocate = _new_node_ids({}, workflow)
     incoming = [parts for link in links if (parts := _workflow_link_parts(link)) is not None
@@ -665,13 +654,8 @@ def _expand_workflow_only_reference(workflow, reference_id, preset, frozen_vecto
             _remove_link_from_slots(by_id, link)
         else:
             retained.append(link)
-    _remove_reference_reroutes(
-        workflow,
-        {parts[0] for link in removed if (parts := _workflow_link_parts(link)) is not None},
-    )
     workflow["nodes"] = [node for node in nodes if str(node.get("id")) != reference_id]
-    named = reference.get("widgets_values_named", {})
-    filename_enabled = named.get("filename_enabled", widgets[4] if len(widgets) > 4 else False)
+    filename_enabled = _workflow_widget_value(reference, "filename_enabled", 4, False)
     filename_part = str(reference.get("title") or "Scene Preset Reference") if filename_enabled and reference.get("mode", 0) not in (2, 4) else ""
     copied_nodes = _clone_preset_workflow_nodes(preset, mapping, reference, reference_path or reference_id, filename_part)
     if input_id in mapping:
@@ -682,7 +666,7 @@ def _expand_workflow_only_reference(workflow, reference_id, preset, frozen_vecto
     by_id = {str(node.get("id")): node for node in workflow["nodes"] if isinstance(node, dict) and node.get("id") is not None}
 
     old_link_ids = [parts[0] for link in links if (parts := _workflow_link_parts(link)) is not None and isinstance(parts[0], int)]
-    old_link_ids.append(workflow.get("last_link_id") if isinstance(workflow.get("last_link_id"), int) else 0)
+    old_link_ids.append(_workflow_last_id(workflow, "link"))
     next_link_id = max(old_link_ids, default=0) + 1
     added = set()
     physical_edges = _preset_internal_links(preset, mapping)
@@ -693,7 +677,7 @@ def _expand_workflow_only_reference(workflow, reference_id, preset, frozen_vecto
         if (str(target_id), target_slot) in physical_targets:
             continue
         next_link_id = _add_workflow_link(
-            retained, by_id, next_link_id, source_id, source_slot, target_id, target_slot, None, added,
+            workflow, retained, by_id, next_link_id, source_id, source_slot, target_id, target_slot, None, added,
         )
     outgoing = [parts for link in removed if (parts := _workflow_link_parts(link)) is not None and parts[1] == reference_id]
     for _link_id, source_id, source_slot, _target_id, _target_slot, link_type in incoming:
@@ -703,23 +687,23 @@ def _expand_workflow_only_reference(workflow, reference_id, preset, frozen_vecto
         ]
         for target_id, target_slot in targets:
             next_link_id = _add_workflow_link(
-                retained, by_id, next_link_id, source_id, source_slot, target_id, target_slot, link_type, added,
+                workflow, retained, by_id, next_link_id, source_id, source_slot, target_id, target_slot, link_type, added,
             )
     output_id, output_slot = physical_output
     for _link_id, _source_id, _source_slot, target_id, target_slot, link_type in outgoing:
         next_link_id = _add_workflow_link(
-            retained, by_id, next_link_id, output_id, output_slot, target_id, target_slot, link_type, added,
+            workflow, retained, by_id, next_link_id, output_id, output_slot, target_id, target_slot, link_type, added,
         )
     for source_id, source_slot, target_id, target_slot, link_type in physical_edges:
         if incoming and input_id in mapping and str(source_id) == mapping[input_id] and source_slot == 0:
             continue
         next_link_id = _add_workflow_link(
-            retained, by_id, next_link_id, source_id, source_slot, target_id, target_slot, link_type, added,
+            workflow, retained, by_id, next_link_id, source_id, source_slot, target_id, target_slot, link_type, added,
         )
     workflow["links"] = retained
-    numeric_ids = [int(node_id) for node_id in by_id if node_id.isdigit()]
-    workflow["last_node_id"] = max(numeric_ids, default=0)
-    workflow["last_link_id"] = next_link_id - 1
+    if removed:
+        _prune_workflow_reroutes(workflow)
+    _record_expanded_workflow_ids(workflow, by_id, next_link_id - 1)
     return mapping
 
 
@@ -734,7 +718,7 @@ def _expand_workflow_only_references(workflow, preset_snapshots, display_only_re
             node_id = str(matrix["id"])
             prompt = {node_id: _workflow_matrix_api(matrix, workflow)}
             state = {"inserted": set(), "references": {}, "physical_links": []}
-            _inline_matrix_presets(prompt, workflow, node_id, source_ids, state)
+            _inline_matrix_presets(prompt, workflow, node_id, source_ids, state, preset_snapshots)
             _rebuild_expanded_workflow_links(prompt, workflow, state)
             continue
         reference = next(
@@ -773,9 +757,9 @@ def _expand_workflow_only_references(workflow, preset_snapshots, display_only_re
 
 
 def _workflow_matrix_api(node, workflow):
-    from .presets import matrix_row_references
-    values = node.get("widgets_values", [])
-    serialized = node.get("widgets_values_named", {}).get("matrix_json", values[0] if values else "")
+    from .presets import _workflow_matrix_json, matrix_row_references
+
+    serialized = _workflow_matrix_json(node)
     api = {"class_type": "SceneMatrix", "inputs": {"matrix_json": serialized},
            "_meta": {"title": node.get("title", "Scene Matrix")}}
     if not matrix_row_references(str(node["id"]), api):
@@ -788,16 +772,19 @@ def _workflow_matrix_api(node, workflow):
     return api
 
 
-def _inline_matrix_presets(prompt, workflow, node_id, source_ids, state):
-    from .presets import matrix_execution_graph, matrix_row_references
+def _inline_matrix_presets(prompt, workflow, node_id, source_ids, state, preset_snapshots=None):
+    from .presets import matrix_execution_graph, matrix_row_references, matrix_uses_variables
     node = prompt[node_id]
     if node.get("class_type") != "SceneMatrix" or not matrix_row_references(node_id, node):
         return False
     original = next(node for node in workflow["nodes"] if str(node.get("id")) == node_id)
     source_id = source_ids.get(node_id, node_id)
-    graph = matrix_execution_graph(node_id, node, source_id)
+    route_aware = ("scene_prompt" in node["inputs"] and
+                   matrix_uses_variables(node_id, node, preset_snapshots or {}, source_id=source_id))
+    graph = matrix_execution_graph(node_id, node, source_id, route_aware=route_aware)
     allocate = state.get("allocate") or _new_node_ids(prompt, workflow)
     mapping = {key: node_id if key == node_id else allocate() for key in graph}
+    seed_id = mapping.get(f"{node_id}/matrix-variable-seed")
     by_id = {str(node["id"]): node for node in workflow["nodes"]}
     scene_slot = next((slot for slot, value in enumerate(original.get("inputs", [])) if value.get("name") == "scene_prompt"), None)
     retained = []
@@ -805,8 +792,11 @@ def _inline_matrix_presets(prompt, workflow, node_id, source_ids, state):
         parts = _workflow_link_parts(link)
         if parts and parts[3] == node_id:
             _remove_link_from_slots(by_id, link)
+            state["matrix_links_removed"] = True
             if parts[4] == scene_slot:
                 state["physical_links"].append((parts[1], parts[2], node_id, 0, parts[5]))
+                if seed_id is not None:
+                    state["physical_links"].append((parts[1], parts[2], seed_id, 0, parts[5]))
         else:
             retained.append(link)
     workflow["links"] = retained
@@ -843,10 +833,13 @@ def _inline_matrix_presets(prompt, workflow, node_id, source_ids, state):
             widgets = []
             if inputs.get("scene_scope_only_right"):
                 properties["scene_matrix_scope_only_right"] = True
+        elif kind == "SceneExpandedMatrix":
+            names = ["scene_prompt", "rows", "matrix_seed"]
+            widgets = []
         else:
             names = [f"scene_prompt{number}" for number in range(1, 11)]
             widgets = []
-        workflow["nodes"].append({"id": _workflow_id(new_id), "type": kind, "mode": 0,
+        workflow["nodes"].append({"id": original["id"] if key == node_id else _workflow_id(new_id), "type": kind, "mode": 0,
             "flags": copy.deepcopy(original.get("flags", {})) if key == node_id else {},
             "order": original.get("order", 0) if key == node_id else 0,
             "title": original.get("title", "Scene Matrix") if key == node_id else copied.get("_meta", {}).get("title", kind),
@@ -879,7 +872,7 @@ def expand_preset_references(prompt, workflow, preset_snapshots, expand_workflow
     for node_id in state["pending"]:
         node = expanded_prompt[node_id]
         if node.get("class_type") != PRESET_REFERENCE:
-            _inline_matrix_presets(expanded_prompt, expanded_workflow, str(node_id), source_ids, state)
+            _inline_matrix_presets(expanded_prompt, expanded_workflow, str(node_id), source_ids, state, preset_snapshots)
             continue
         reference_id = str(node_id)
         inputs = expanded_prompt[reference_id].get("inputs")

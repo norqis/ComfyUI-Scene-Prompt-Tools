@@ -338,6 +338,30 @@ def _workflow_link_parts(link):
     return None
 
 
+def _workflow_id_state(workflow, kind):
+    if workflow.get("version") == 1:
+        return workflow.setdefault("state", {}), f"last{kind.title()}Id"
+    return workflow, f"last_{kind}_id"
+
+
+def _workflow_last_id(workflow, kind):
+    state, key = _workflow_id_state(workflow, kind)
+    value = state.get(key)
+    return value if type(value) is int else 0
+
+
+def _record_workflow_last_id(workflow, kind, value):
+    state, key = _workflow_id_state(workflow, kind)
+    state[key] = max(_workflow_last_id(workflow, kind), value)
+
+
+def _new_workflow_link(workflow, link_id, source_id, source_slot, target_id, target_slot, link_type):
+    if workflow.get("version") == 1:
+        return {"id": link_id, "origin_id": source_id, "origin_slot": source_slot,
+                "target_id": target_id, "target_slot": target_slot, "type": link_type}
+    return [link_id, source_id, source_slot, target_id, target_slot, link_type]
+
+
 def _prune_workflow_node_links(nodes, link_ids):
     for node in nodes:
         for input_slot in node.get("inputs", []) if isinstance(node, dict) else []:
@@ -359,6 +383,7 @@ def _remove_workflow_links(workflow, link_ids):
 def _prune_workflow_reroutes(workflow):
     """Remove reroute metadata that refers to links excluded from a workflow slice."""
     link_ids = {_workflow_link_id(link) for link in workflow.get("links", [])}
+    link_parents = {link.get("parentId") for link in workflow.get("links", []) if isinstance(link, dict)}
     extra = workflow.get("extra")
     link_extensions = extra.get("linkExtensions") if isinstance(extra, dict) else None
     valid_extensions = [
@@ -380,7 +405,7 @@ def _prune_workflow_reroutes(workflow):
             for reroute in reroutes
             if isinstance(reroute, dict) and reroute.get("id") is not None
         }
-        needed = {
+        needed = link_parents.intersection(by_id) | {
             extension.get("parentId")
             for extension in valid_extensions
             if extension.get("parentId") in by_id
@@ -422,8 +447,7 @@ def _rewire_workflow_links_from_prompt(workflow, prompt):
         link_id for link in links
         if isinstance((link_id := _workflow_link_id(link)), int) and not isinstance(link_id, bool)
     ]
-    if isinstance(workflow.get("last_link_id"), int) and not isinstance(workflow["last_link_id"], bool):
-        numeric_link_ids.append(workflow["last_link_id"])
+    numeric_link_ids.append(_workflow_last_id(workflow, "link"))
     next_link_id = max(numeric_link_ids, default=0) + 1
 
     for target_id, prompt_node in prompt.items():
@@ -457,20 +481,17 @@ def _rewire_workflow_links_from_prompt(workflow, prompt):
             if not isinstance(source_output, dict) or not isinstance(target_input, dict):
                 continue
             link_type = target_input.get("type") or source_output.get("type") or "*"
-            links.append([
-                next_link_id, source.get("id"), source_slot,
+            links.append(_new_workflow_link(
+                workflow, next_link_id, source.get("id"), source_slot,
                 target.get("id"), target_slot, link_type,
-            ])
+            ))
             if not isinstance(source_output.get("links"), list):
                 source_output["links"] = []
             source_output["links"].append(next_link_id)
             target_input["link"] = next_link_id
             existing.add(key)
             next_link_id += 1
-    previous_last_link_id = workflow.get("last_link_id", 0)
-    if not isinstance(previous_last_link_id, int) or isinstance(previous_last_link_id, bool):
-        previous_last_link_id = 0
-    workflow["last_link_id"] = max(next_link_id - 1, previous_last_link_id)
+    _record_workflow_last_id(workflow, "link", next_link_id - 1)
 
 
 def _workflow_group_intersects_node(group, node):
@@ -582,7 +603,7 @@ def _slice_workflow_for_output(
 
 SCENE_NODE_TYPES = {
     "ScenePrompter", "ScenePromptLLM", "ScenePrompterMerge", "ScenePrompterQueue", "ScenePromptRandomRoute", "ScenePromptRandomRouteOutput", "ScenePrompterExpand",
-    "ScenePromptCounter", "ScenePromptGate", "ScenePromptReverse", "ScenePromptDelete", "SceneMatrix", "ScenePath", "SceneEmptyLatent",
+    "ScenePromptCounter", "ScenePromptGate", "ScenePromptReverse", "ScenePromptDelete", "SceneMatrix", "SceneExpandedMatrix", "ScenePath", "SceneEmptyLatent",
     "ScenePromptSetter", "ScenePromptGetter",
     "SceneApplyModel", "SceneApplyLora",
     "ScenePromptCallback",
@@ -901,7 +922,10 @@ def _selected_ancestor_ids(prompt, target_id, scene_info, selected_scene_ids=Non
                         f"Scene Save Image の生成経路を保存できません: ノード {node_id} の入力 {input_name} が存在しないノード {source_id} を参照しています。"
                     )
                 is_scene_input = (class_type in SCENE_NODE_TYPES or class_type == "ScenePromptToText") and input_name in _scene_prompt_input_names(node)
-                pending.append((source_id, is_scene_input, physical))
+                # A Matrix's synthetic Preset Input reconnects the selected upstream
+                # branch, not every branch visible from the Getter's raw row program.
+                through_physical = physical and not (class_type == "ScenePresetInput" and input_name == "scene_variables")
+                pending.append((source_id, is_scene_input, through_physical))
     return included
 
 
@@ -913,6 +937,8 @@ def _scene_prompt_input_names(node):
         return SCENE_PROMPT_INPUT_NAMES
     if class_type == "ScenePrompterMerge":
         return ("scene_prompt1", "scene_prompt2")
+    if class_type == "SceneExpandedMatrix":
+        return ("scene_prompt", "rows", "matrix_seed")
     if class_type == "ScenePromptSetter":
         return ("scene_prompt", "input_scene_prompt")
     if class_type == "ScenePresetInput":
@@ -1209,7 +1235,7 @@ def _metadata_for_save_mode(
             expand_preset_contents = True
 
     if expand_preset_contents and isinstance(prompt, dict):
-        from .presets import matrix_row_references
+        from .presets import _workflow_references, matrix_row_references
 
         has_prompt_reference = any(
             isinstance(node, dict) and (
@@ -1220,16 +1246,7 @@ def _metadata_for_save_mode(
         )
         workflow = extra_pnginfo.get("workflow") if isinstance(extra_pnginfo, dict) else None
         has_workflow_reference = (
-            metadata_mode == SAVE_METADATA_WORKFLOW
-            and isinstance(workflow, dict)
-            and any(
-                (
-                    isinstance(node, dict)
-                    and node.get("type") == "ScenePresetReference"
-                    and node.get("mode") not in {2, 4}
-                )
-                for node in workflow.get("nodes", [])
-            )
+            not has_prompt_reference and metadata_mode == SAVE_METADATA_WORKFLOW and _workflow_references(workflow)
         )
         expand_preset_contents = has_prompt_reference or has_workflow_reference
 

@@ -25,7 +25,7 @@ from .scene_prompt_tools.nodes import (
 from .scene_prompt_tools.llm_node import ScenePromptLLM
 from .scene_prompt_tools.switches import ScenePromptMakeSwitch
 from .scene_prompt_tools.prompt import ScenePrompt
-from .scene_prompt_tools.presets import ScenePresetInput, ScenePresetOutput, ScenePresetReference
+from .scene_prompt_tools.presets import SceneExpandedMatrix, ScenePresetInput, ScenePresetOutput, ScenePresetReference
 from .scene_prompt_tools.routes import define_routes
 
 
@@ -34,6 +34,7 @@ NODE_CLASS_MAPPINGS = {
     "ScenePromptLLM": ScenePromptLLM,
     "ScenePromptMakeSwitch": ScenePromptMakeSwitch,
     "SceneMatrix": SceneMatrix,
+    "SceneExpandedMatrix": SceneExpandedMatrix,
     "ScenePath": ScenePath,
     "ScenePrompterMerge": ScenePromptMerge,
     "ScenePromptCounter": ScenePromptCounter,
@@ -65,6 +66,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "ScenePromptLLM": "Scene Prompt (LLM)",
     "ScenePromptMakeSwitch": "Scene Prompt Make Switch",
     "SceneMatrix": "Scene Matrix",
+    "SceneExpandedMatrix": "Scene Matrix (Expanded)",
     "ScenePath": "Scene Path",
     "ScenePrompterMerge": "Scene Prompt Merge",
     "ScenePromptCounter": "Scene Prompt Count",

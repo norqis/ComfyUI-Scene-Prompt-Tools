@@ -214,20 +214,127 @@ class SceneVariablesPresetTests(unittest.TestCase):
                 self.assertEqual(len(inlet_ids), 1)
                 self.assertEqual({edge[3] for edge in extra["workflow"]["links"] if edge[1] == 3} & inlet_ids, inlet_ids)
 
-    def test_matrix_preset_getter_rejects_uncorrelated_queue_input(self):
+    def matrix_after_queue(self):
         self.nested_getter()
-        graph = {"1": scene_prompt("A"), "2": scene_prompt("B"),
-                 "3": node("ScenePromptSetter", name="setting", scene_prompt=["1", 0]),
-                 "4": node("ScenePromptSetter", name="setting", scene_prompt=["2", 0]),
-                 "5": node("ScenePrompterQueue", scene_prompt1=["3", 0], scene_prompt2=["4", 0]),
-                 "6": node("SceneMatrix", scene_prompt=["5", 0], matrix_json=json.dumps({"version": 1, "sets": [
+        return {"1": scene_prompt("pass A"), "2": scene_prompt("pass B"),
+                "3": node("SceneMatrix", matrix_json=json.dumps({"version": 1, "sets": [
+                    matrix_line("A-one", positive_base="saved A1"), matrix_line("A-two", positive_base="saved A2"),
+                ]})),
+                "4": scene_prompt("saved B"),
+                "5": node("ScenePromptSetter", name="setting", scene_prompt=["1", 0], input_scene_prompt=["3", 0]),
+                "6": node("ScenePromptSetter", name="setting", scene_prompt=["2", 0], input_scene_prompt=["4", 0]),
+                "7": node("ScenePrompterQueue", scene_prompt1=["5", 0], scene_prompt2=["6", 0], order_mode="alternate"),
+                "8": node("ScenePromptCounter", scene_prompt=["7", 0], count=2),
+                "9": node("SceneMatrix", scene_prompt=["8", 0], matrix_json=json.dumps({"version": 1, "sets": [
                      matrix_line("preset", row_kind="preset", preset_id="middle"),
-                 ]})),
-                 "20": node("ScenePrompterExpand", scene_prompt=["6", 0])}
+                ]})),
+                "20": node("ScenePrompterExpand", scene_prompt=["9", 0]),
+                "30": node("SceneSaveImage", scene_info=["20", 2])}
+
+    def test_matrix_preset_getter_uses_each_queue_route_with_unequal_row_counts(self):
+        graph = self.matrix_after_queue()
+        pattern = ["pass A, saved A1", "pass A, saved A2", "pass B, saved B"]
+        for nested_matrix in (False, True):
+            case = copy.deepcopy(graph)
+            if nested_matrix:
+                nested = copy.deepcopy(graph["9"])
+                nested["inputs"]["scene_prompt"] = ["1", 0]
+                self.save_preset("outer", {"1": node("ScenePresetInput"), "2": nested,
+                                           "3": node("ScenePresetOutput", scene_prompt=["2", 0])})
+                case["9"] = node("ScenePresetReference", preset_id="outer", scene_prompt=["8", 0])
+            with self.subTest(nested_matrix=nested_matrix):
+                response = self.prepare(case)
+                self.assertEqual(response["status"], 200, response)
+                self.assertEqual(response["payload"]["total_batches"], 6)
+                self.assertEqual(self.texts(self.plan(case, response["payload"]["run_handle"])), pattern * 2)
+
+        graph["6"]["inputs"]["name"] = "unrelated"
         response = self.prepare(graph)
         self.assertEqual(response["status"], 400, response)
-        self.assertIn("Matrix", response["payload"]["error"])
-        self.assertIn("Queue", response["payload"]["error"])
+        self.assertIn("変数「setting」はこの生成経路で未登録です", response["payload"]["error"])
+        self.assertNotIn("run_handle", response["payload"])
+
+        graph["10"] = node("ScenePromptGate", enabled=False, scene_prompt=["6", 0])
+        graph["7"]["inputs"]["scene_prompt2"] = ["10", 0]
+        response = self.prepare(graph)
+        self.assertEqual(response["status"], 200, response)
+        self.assertEqual(self.texts(self.plan(graph, response["payload"]["run_handle"])), pattern[:2] * 2)
+
+    def test_later_matrix_can_still_read_the_queue_routes(self):
+        graph = self.matrix_after_queue()
+        common = scene_prompt("common")
+        common["inputs"]["scene_prompt"] = ["1", 0]
+        self.save_preset("ordinary", {"1": node("ScenePresetInput"), "2": common,
+                                      "3": node("ScenePresetOutput", scene_prompt=["2", 0])})
+        graph["10"] = node("SceneMatrix", scene_prompt=["8", 0], matrix_json=json.dumps({"version": 1, "sets": [
+            matrix_line("normal preset", row_kind="preset", preset_id="ordinary"),
+        ]}))
+        graph["9"]["inputs"]["scene_prompt"] = ["10", 0]
+        response = self.prepare(graph)
+        self.assertEqual(response["status"], 200, response)
+        self.assertEqual(self.texts(self.plan(graph, response["payload"]["run_handle"])),
+                         ["pass A, common, saved A1", "pass A, common, saved A2", "pass B, common, saved B"] * 2)
+
+        graph["10"] = node("ScenePromptGetter", scene_prompt=["7", 0], name="setting")
+        graph["9"]["inputs"]["scene_prompt"] = ["10", 1]
+        response = self.prepare(graph)
+        self.assertEqual(response["status"], 200, response)
+        self.assertEqual(self.texts(self.plan(graph, response["payload"]["run_handle"])),
+                         ["saved A1", "saved A1, saved A2", "saved B", "saved A2, saved A1", "saved A2"])
+
+    def test_expanded_matrix_png_replays_second_queue_arm_and_keeps_rows_editable(self):
+        graph = self.matrix_after_queue()
+        workflow = self.workflow(graph)
+        response = self.prepare(graph, workflow=workflow)
+        self.assertEqual(response["status"], 200, response)
+        handle = response["payload"]["run_handle"]
+        plan = self.plan(graph, handle)
+        _positive, _negative, info, *_ = self.nodes.ScenePromptExpand().expand(scene_prompt=plan, unique_id="20", current_index=2)
+        info["run_handle"] = handle
+        wanted = ["pass A, saved A1", "pass A, saved A2", "pass B, saved B"]
+        for mode, ordered in ((self.nodes.SAVE_METADATA_WORKFLOW, wanted * 2),
+                              (self.nodes.SAVE_METADATA_EXECUTION_PATH, [wanted[-1]] * 2)):
+            with self.subTest(mode=mode):
+                replay, extra = self.nodes._metadata_for_save_mode(graph, {"workflow": workflow}, "30", mode, info, True)
+                self.assertEqual(self.texts(self.plan(replay)), ordered)
+                sink = replay["9"]
+                self.assertEqual(sink["class_type"], "SceneExpandedMatrix")
+                self.assertNotIn("ScenePresetReference", {value["class_type"] for value in replay.values()})
+                self.assertEqual({edge[4] for edge in extra["workflow"]["links"] if edge[3] == 9}, {0, 1, 2})
+                resolved_input = self.presets._scene_node_value(replay, sink["inputs"]["scene_prompt"][0], {}, set())
+                self.assertEqual(self.texts(self.presets.SceneExpandedMatrix().build(
+                    resolved_input, sink["inputs"]["rows"], sink["inputs"]["matrix_seed"], prompt=replay, unique_id="9")[0]), ordered)
+                getter = next(value for value in replay.values() if value["class_type"] == "ScenePromptGetter")
+                getter["inputs"]["name"] = "edited"
+                failed = self.prepare(replay)
+                self.assertEqual(failed["status"], 400, failed)
+                self.assertIn("変数「edited」", failed["payload"]["error"])
+
+    def test_selected_png_keeps_matrix_event_order_after_fixed_queue_arm_is_pruned(self):
+        graph = self.matrix_after_queue()
+        graph["4"] = node("SceneMatrix", matrix_json=json.dumps({"version": 1, "sets": [
+            matrix_line("B1", positive_base="saved B1"), matrix_line("B2", positive_base="saved B2"),
+        ]}))
+        graph["8"] = node("ScenePromptCounter", scene_prompt=["5", 0], count=1, enable_downstream_count=False)
+        graph["7"]["inputs"].update(scene_prompt1=["8", 0], order_mode="input_order")
+        graph["9"]["inputs"]["scene_prompt"] = ["7", 0]
+        graph["10"] = node("ScenePromptCounter", scene_prompt=["9", 0], count=2)
+        graph["20"]["inputs"]["scene_prompt"] = ["10", 0]
+        workflow = self.workflow(graph)
+        response = self.prepare(graph, workflow=workflow)
+        self.assertEqual(response["status"], 200, response)
+        handle = response["payload"]["run_handle"]
+        original = self.plan(graph, handle)
+        expected_b = ["pass B, saved B1", "pass B, saved B2"] * 2
+        self.assertEqual(self.texts(original), ["pass A, saved A1", "pass A, saved A2", *expected_b])
+        original_text, _, info, *_ = self.nodes.ScenePromptExpand().expand(scene_prompt=original, unique_id="20", current_index=4)
+        info["run_handle"] = handle
+        replay, _ = self.nodes._metadata_for_save_mode(
+            graph, {"workflow": workflow}, "30", self.nodes.SAVE_METADATA_EXECUTION_PATH, info, True,
+        )
+        replay_text = self.texts(self.plan(replay))
+        self.assertEqual(replay_text, expected_b)
+        self.assertEqual(replay_text[replay["20"]["inputs"]["current_index"]], original_text)
 
     def test_preset_validation_rejects_invalid_getter_slot_and_name_type(self):
         leaf = self.nested_getter()
