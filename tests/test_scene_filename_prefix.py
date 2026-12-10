@@ -1482,16 +1482,29 @@ class SceneFilenamePrefixTests(unittest.TestCase):
         self.assertNotIn("model_b", saved_prompt)
         self.assertNotIn("lora_b", saved_prompt)
 
-    def test_generation_path_metadata_drops_superseded_serial_model_loader(self):
+    def _saved_model_links(self, prompt, node_id):
+        presets = importlib.import_module(f"{self.nodes.__package__}.presets")
+        plan = presets._scene_node_value(prompt, node_id, {}, set())
+        return self.nodes.item_for_normalized_plan(plan, 0)["row"]["model_links"]
+
+    def _scene_prompt_graph_node(self):
+        return {"class_type": "ScenePrompter", "inputs": {
+            "prompt_name": "", "positive_base": "", "positive_json": self.nodes.DEFAULT_SELECTED_JSON,
+            "negative_base": "", "negative_json": self.nodes.DEFAULT_SELECTED_JSON,
+            "category_order": "", "seed": 0, "randomize": False,
+        }}
+
+    def test_generation_path_metadata_keeps_superseded_serial_model_and_loader(self):
         prompt = {
-            "scene": {"class_type": "ScenePrompter", "inputs": {}},
+            "scene": self._scene_prompt_graph_node(),
             "loader_a": {"class_type": "CheckpointLoaderSimple", "inputs": {}},
             "loader_b": {"class_type": "CheckpointLoaderSimple", "inputs": {}},
             "model_a": {"class_type": "SceneApplyModel", "inputs": {
                 "scene_prompt": ["scene", 0],
                 "model": ["loader_a", 0], "clip": ["loader_a", 1], "vae": ["loader_a", 2],
             }},
-            "lora": {"class_type": "SceneApplyLora", "inputs": {"scene_prompt": ["model_a", 0]}},
+            "lora": {"class_type": "SceneApplyLora", "inputs": {"scene_prompt": ["model_a", 0],
+                "lora_name": "fixture.safetensors", "strength_model": 1.0, "strength_clip": 1.0}},
             "model_b": {"class_type": "SceneApplyModel", "inputs": {
                 "scene_prompt": ["lora", 0],
                 "model": ["loader_b", 0], "clip": ["loader_b", 1], "vae": ["loader_b", 2],
@@ -1528,14 +1541,12 @@ class SceneFilenamePrefixTests(unittest.TestCase):
             prompt, {"workflow": workflow}, "save", self.nodes.SAVE_METADATA_EXECUTION_PATH,
             {"source_node_ids": ["scene", "model_a", "lora", "model_b", "expand"]},
         )
-        self.assertEqual(set(saved_prompt), {"scene", "loader_b", "lora", "model_b", "expand", "save"})
-        self.assertNotIn("loader_a", saved_prompt)
-        self.assertNotIn("model_a", saved_prompt)
-        self.assertEqual(saved_prompt["lora"]["inputs"]["scene_prompt"], ["scene", 0])
-        self.assertEqual(saved_prompt["model_b"]["inputs"]["scene_prompt"], ["lora", 0])
+        self.assertEqual(saved_prompt, prompt)
+        self.assertEqual(self._saved_model_links(saved_prompt, "model_b"),
+                         {"model": ["loader_b", 0], "clip": ["loader_b", 1], "vae": ["loader_b", 2]})
         saved_workflow = saved_extra["workflow"]
         self.assertEqual({str(node["id"]) for node in saved_workflow["nodes"]}, set(saved_prompt))
-        self.assertIn(["scene", 0, "lora"], [[str(link[1]), link[2], str(link[3])] for link in saved_workflow["links"]])
+        self.assertEqual(saved_workflow["links"], links)
         for node in saved_prompt.values():
             for value in node["inputs"].values():
                 if isinstance(value, list) and len(value) == 2:
@@ -1544,12 +1555,11 @@ class SceneFilenamePrefixTests(unittest.TestCase):
             self.assertIn(str(link[1]), saved_prompt)
             self.assertIn(str(link[3]), saved_prompt)
 
-    def test_generation_path_metadata_contracts_deep_actual_model_chain(self):
+    def test_generation_path_metadata_keeps_deep_actual_model_chain(self):
         prompt = {"base": {"class_type": "ScenePrompter", "inputs": {}},
                   "loader": {"class_type": "CheckpointLoaderSimple", "inputs": {}}}
-        # Visit the deep tail first regardless of the process hash seed, so an
-        # earlier shallow contraction cannot hide recursive traversal.
-        model_ids = list(set(f"model{i}" for i in range(1500)) - set())[::-1] + ["final_model"]
+        # The endpoint forces traversal of over 1,500 original model links.
+        model_ids = [f"model{i}" for i in reversed(range(1500))] + ["final_model"]
         selected, plan = ["base"], None
         for node_id in model_ids:
             prompt[node_id] = {"class_type": "SceneApplyModel", "inputs": {
@@ -1563,14 +1573,13 @@ class SceneFilenamePrefixTests(unittest.TestCase):
         prompt["save"] = {"class_type": "SceneSaveImage", "inputs": {"scene_info": ["expand", 2]}}
         saved, _ = self.nodes._metadata_for_save_mode(
             prompt, None, "save", self.nodes.SAVE_METADATA_EXECUTION_PATH, {"source_node_ids": [*selected, "expand"]})
-        self.assertEqual(set(saved), {"base", "loader", "final_model", "expand", "save"})
-        self.assertEqual(saved["final_model"]["inputs"]["scene_prompt"], ["base", 0])
-        self.assertEqual(prompt["final_model"]["inputs"]["scene_prompt"], [model_ids[-2], 0])
+        self.assertEqual(saved, prompt)
+        self.assertEqual(saved["final_model"]["inputs"]["scene_prompt"], [model_ids[-2], 0])
 
-    def test_generation_path_metadata_contracts_models_behind_merge_and_queue(self):
+    def test_generation_path_metadata_keeps_models_behind_merge_and_queue(self):
         prompt = {
-            "left": {"class_type": "ScenePrompter", "inputs": {}},
-            "right": {"class_type": "ScenePrompter", "inputs": {}},
+            "left": self._scene_prompt_graph_node(),
+            "right": self._scene_prompt_graph_node(),
             "loader_a": {"class_type": "CheckpointLoaderSimple", "inputs": {}},
             "loader_b": {"class_type": "CheckpointLoaderSimple", "inputs": {}},
             "model_a": {"class_type": "SceneApplyModel", "inputs": {
@@ -1605,11 +1614,10 @@ class SceneFilenamePrefixTests(unittest.TestCase):
             self.nodes.SAVE_METADATA_EXECUTION_PATH,
             {"source_node_ids": ["left", "right", "model_a", "merge", "queue", "model_b", "expand"]},
         )
-        self.assertNotIn("loader_a", saved_prompt)
-        self.assertNotIn("model_a", saved_prompt)
-        self.assertEqual(saved_prompt["merge"]["inputs"]["scene_prompt1"], ["left", 0])
-        self.assertEqual(saved_prompt["queue"]["inputs"]["scene_prompt1"], ["merge", 0])
-        self.assertEqual(saved_prompt["model_b"]["inputs"]["scene_prompt"], ["queue", 0])
+        self.assertEqual(saved_prompt, prompt)
+        self.assertEqual(saved_extra["workflow"]["links"], links)
+        self.assertEqual(self._saved_model_links(saved_prompt, "model_b"),
+                         {"model": ["loader_b", 0], "clip": ["loader_b", 1], "vae": ["loader_b", 2]})
         saved_ids = set(saved_prompt)
         self.assertEqual({str(node["id"]) for node in saved_extra["workflow"]["nodes"]}, saved_ids)
         for node in saved_prompt.values():
@@ -1621,8 +1629,8 @@ class SceneFilenamePrefixTests(unittest.TestCase):
         loader_a = "loader" if same_loader else "loader_a"
         loader_b = "loader" if same_loader else "loader_b"
         prompt = {
-            "left": {"class_type": "ScenePrompter", "inputs": {}},
-            "right": {"class_type": "ScenePrompter", "inputs": {}},
+            "left": self._scene_prompt_graph_node(),
+            "right": self._scene_prompt_graph_node(),
             loader_a: {"class_type": "CheckpointLoaderSimple", "inputs": {}},
             **({} if same_loader else {loader_b: {"class_type": "CheckpointLoaderSimple", "inputs": {}}}),
             "model_a": {"class_type": "SceneApplyModel", "inputs": {
@@ -1663,23 +1671,24 @@ class SceneFilenamePrefixTests(unittest.TestCase):
             {"source_node_ids": ["left", "model_a", "right", "model_b", "merge", "queue", "expand"]},
         )
 
-    def test_generation_path_metadata_keeps_right_sibling_merge_model_and_queue_route(self):
+    def test_generation_path_metadata_keeps_both_merge_model_siblings_and_queue_route(self):
         saved_prompt, saved_extra = self._sibling_merge_model_metadata()
-        self.assertNotIn("loader_a", saved_prompt)
-        self.assertNotIn("model_a", saved_prompt)
         self.assertEqual(
             set(saved_prompt),
-            {"left", "right", "loader_b", "model_b", "merge", "queue", "expand", "save"},
+            {"left", "right", "loader_a", "loader_b", "model_a", "model_b", "merge", "queue", "expand", "save"},
         )
-        self.assertEqual(saved_prompt["merge"]["inputs"]["scene_prompt1"], ["left", 0])
+        self.assertEqual(saved_prompt["merge"]["inputs"]["scene_prompt1"], ["model_a", 0])
         self.assertEqual(saved_prompt["merge"]["inputs"]["scene_prompt2"], ["model_b", 0])
+        self.assertEqual(saved_prompt["model_a"]["inputs"]["model"], ["loader_a", 0])
         self.assertEqual(saved_prompt["model_b"]["inputs"]["model"], ["loader_b", 0])
         self.assertEqual(saved_prompt["queue"]["inputs"]["scene_prompt1"], ["merge", 0])
+        self.assertEqual(self._saved_model_links(saved_prompt, "queue"),
+                         {"model": ["loader_b", 0], "clip": ["loader_b", 1], "vae": ["loader_b", 2]})
         saved_workflow = saved_extra["workflow"]
         saved_ids = set(saved_prompt)
         self.assertEqual({str(node["id"]) for node in saved_workflow["nodes"]}, saved_ids)
         workflow_routes = {(str(link[1]), link[2], str(link[3])) for link in saved_workflow["links"]}
-        self.assertIn(("left", 0, "merge"), workflow_routes)
+        self.assertIn(("model_a", 0, "merge"), workflow_routes)
         self.assertIn(("model_b", 0, "merge"), workflow_routes)
         workflow_links = {link[0]: link for link in saved_workflow["links"]}
         self.assertTrue(all(
@@ -1702,16 +1711,18 @@ class SceneFilenamePrefixTests(unittest.TestCase):
                 if isinstance(value, list) and len(value) == 2:
                     self.assertIn(str(value[0]), saved_ids)
 
-    def test_generation_path_metadata_uses_merge_source_order_when_models_share_loader(self):
+    def test_generation_path_metadata_preserves_merge_source_order_when_models_share_loader(self):
         saved_prompt, saved_extra = self._sibling_merge_model_metadata(same_loader=True)
-        self.assertNotIn("model_a", saved_prompt)
         self.assertEqual(
             set(saved_prompt),
-            {"left", "right", "loader", "model_b", "merge", "queue", "expand", "save"},
+            {"left", "right", "loader", "model_a", "model_b", "merge", "queue", "expand", "save"},
         )
-        self.assertEqual(saved_prompt["merge"]["inputs"]["scene_prompt1"], ["left", 0])
+        self.assertEqual(saved_prompt["merge"]["inputs"]["scene_prompt1"], ["model_a", 0])
         self.assertEqual(saved_prompt["merge"]["inputs"]["scene_prompt2"], ["model_b", 0])
-        self.assertEqual(saved_prompt["model_b"]["inputs"]["model"], ["loader", 0])
+        for model_id in ("model_a", "model_b"):
+            self.assertEqual(saved_prompt[model_id]["inputs"]["model"], ["loader", 0])
+        self.assertEqual(self._saved_model_links(saved_prompt, "queue"),
+                         {"model": ["loader", 0], "clip": ["loader", 1], "vae": ["loader", 2]})
         self.assertEqual({str(node["id"]) for node in saved_extra["workflow"]["nodes"]}, set(saved_prompt))
 
     def test_execution_path_rebases_queue_second_branch_and_preserves_repeat(self):
